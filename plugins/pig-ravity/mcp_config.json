@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "pig-ravity": {
+      "command": "node",
+      "args": [
+        "<REPLACE_WITH_YOUR_HOME>/.gemini/config/plugins/pig-ravity/server/server.mjs"
+      ],
+      "enabledTools": [
+        "pig_list_providers",
+        "pig_repo_map",
+        "pig_run",
+        "opencode_usage"
+      ],
+      "timeoutSeconds": 3600
+    }
+  }
+}

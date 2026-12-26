@@ -1,0 +1,19 @@
+{
+  "defaultProvider": "opencode-go",
+  "defaultModel": "deepseek-v4.1-flash",
+  "reasoningEffort": "low",
+  "maxStepsByEffort": {
+    "low": 12,
+    "high": 20,
+    "max": 30
+  },
+  "timeoutSecByEffort": {
+    "low": 300,
+    "high": 600,
+    "max": 900
+  },
+  "antigravityCodeEdit": {
+    "mode": "ask"
+  },
+  "customProviders": {}
+}

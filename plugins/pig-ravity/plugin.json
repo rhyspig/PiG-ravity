@@ -1,0 +1,11 @@
+{
+  "name": "pig-ravity",
+  "displayName": "PiG-ravity",
+  "version": "1.0.0",
+  "description": "Auto-enabled strict Antigravity × Pi Core execution bridge to save Antigravity coding tokens: Antigravity commands, verifies, and commits; an in-process minimalist Pi worker (OpenCode Go / deepseek-v4.1-flash by default) executes tightly-scoped coding steps with ~300-token system prompt, tool-level + Git dual whitelist protection, step limits, multi-turn rework sessions, and an auto-refreshing OpenCode usage dashboard.",
+  "suggestedPrompts": [
+    "帮我拆解需求并通过 pig_run 逐步实现，严格控制修改范围",
+    "查看当前 OpenCode Go 用量面板",
+    "用 pig_run 只读审查当前 git diff 中的 P0/P1 风险"
+  ]
+}
