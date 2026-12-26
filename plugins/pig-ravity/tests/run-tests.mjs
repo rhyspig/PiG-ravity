@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -6,33 +7,59 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
-  getDefaultMaxStepsForEffort,
-  getDefaultTimeoutForEffort,
+  getFullProviderCatalog,
   loadPluginConfig,
-  normalizeReasoningEffort,
+  rankRecommendedModels,
+  resolvePiModel,
+  resolveProviderApiKey,
+  savePluginConfig,
 } from "../server/config.mjs";
+import {
+  deleteStoredApiKey,
+  getCredentialsPath,
+  getStoredApiKey,
+  maskSecret,
+  setStoredApiKey,
+} from "../server/credentials.mjs";
 import { createLogger, pruneOldFiles, redactSecrets } from "../server/logger.mjs";
-import { extractSymbolsFromSource, generateRepoMap } from "../server/repo-map.mjs";
+import {
+  PARSER_VERSION,
+  generateRepoMap,
+} from "../server/repo-map.mjs";
 import {
   acquireLockWithStaleRecovery,
+  canonicalRealpath,
   captureRepoSnapshot,
   enforceScopeAndRollback,
   isForbiddenBashCommand,
   isToolWritePathAllowed,
 } from "../server/scope-guard.mjs";
 import {
-  aggregateGlobalUsageLedger,
-  appendUsageLedger,
-  parseOpenCodeUsageCsv,
-} from "../server/usage.mjs";
+  aggregatePluginStats,
+  appendInvocationLedger,
+  getLedgerPath,
+  rotateLedgerIfNeeded,
+} from "../server/stats.mjs";
 import {
+  extractTargetPaths,
   evaluateWriteDecision,
   isAllowedWriteTarget,
+  loadEditGuardConfig,
+  canonicalRealpath as hookCanonicalRealpath,
 } from "../hooks/block-code-writes.mjs";
+import { runPiWorkerTask, waitForActiveWorkersShutdown } from "../server/worker.mjs";
+import {
+  DASHBOARD_APP_URI,
+  executeToolCall,
+  getToolDefinitions,
+  validateToolArgs,
+} from "../server/server.mjs";
+import { mergeConfigFiles } from "../../../scripts/merge-config.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const HOOK_SCRIPT = path.resolve(__dirname, "..", "hooks", "block-code-writes.mjs");
+const PLUGIN_ROOT = path.resolve(__dirname, "..");
+const HOOK_SCRIPT = path.resolve(PLUGIN_ROOT, "hooks", "block-code-writes.mjs");
 
 let passed = 0;
 async function test(name, fn) {
@@ -47,14 +74,16 @@ async function test(name, fn) {
   }
 }
 
-function runHook(payload, extraEnv = {}) {
-  const res = spawnSync(process.execPath, [HOOK_SCRIPT], {
-    input: JSON.stringify(payload),
-    encoding: "utf8",
-    env: { ...process.env, ...extraEnv },
-  });
-  assert.equal(res.status, 0, `hook exited with ${res.status}: ${res.stderr}`);
-  return JSON.parse(res.stdout.trim());
+function mkTmp(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function rmDir(dir) {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // ignore cleanup failures
+  }
 }
 
 function git(cwd, args) {
@@ -65,131 +94,679 @@ function git(cwd, args) {
   });
 }
 
-// 1. Hook tests
-await test("Hook returns ask, remembers approval within same turn, and resets on new turn", () => {
-  const tmpArt = fs.mkdtempSync(path.join(os.tmpdir(), "pig-hook-art-"));
+function initGitRepo(dir) {
+  git(dir, ["init"]);
+  git(dir, ["config", "core.autocrlf", "false"]);
+  git(dir, ["config", "commit.gpgsign", "false"]);
+  git(dir, ["config", "user.email", "test@example.com"]);
+  git(dir, ["config", "user.name", "Test"]);
+}
+
+function runHook(payload, extraEnv = {}) {
+  const res = spawnSync(process.execPath, [HOOK_SCRIPT], {
+    input: JSON.stringify(payload),
+    encoding: "utf8",
+    env: { ...process.env, ...extraEnv },
+  });
+  assert.equal(res.status, 0, `hook exited with ${res.status}: ${res.stderr}`);
+  return JSON.parse(res.stdout.trim());
+}
+
+function approx(actual, expected, epsilon = 1e-9) {
+  assert.equal(typeof actual, "number");
+  assert.ok(
+    Math.abs(actual - expected) < epsilon,
+    `expected ${actual} to be within ${epsilon} of ${expected}`
+  );
+}
+
+// ===========================================================================
+// 1. Credentials, provider catalog & config
+// ===========================================================================
+
+await test("Credentials store writes atomically, masks secrets, and deletes cleanly", () => {
+  const stateRoot = mkTmp("pig-cred-test-");
   try {
-    const basePayload = {
-      conversationId: "conv-1",
-      lastUserInput: "帮我改一下文件",
-      artifactDirectoryPath: tmpArt,
-      toolCall: { name: "edit_file", args: { Path: "D:/repo/src/a.ts" } },
-    };
-    assert.equal(runHook({ ...basePayload, hookEventName: "PreToolUse" }).decision, "ask");
-    runHook({ ...basePayload, hookEventName: "PostToolUse" });
+    assert.equal(maskSecret(""), "");
+    assert.equal(maskSecret(null), "");
+    assert.equal(maskSecret("short"), "sh****");
+    assert.equal(maskSecret("12345678"), "12****");
+    assert.equal(maskSecret("sk-abcdefgh1234"), "sk-a...1234");
+
+    const secret = "sk-abcdefgh12345678";
+    const saved = setStoredApiKey("openai", secret, stateRoot);
+    assert.equal(saved.configured, true);
+    assert.equal(saved.source, "stored");
+    assert.equal(saved.maskedHint, maskSecret(secret));
+    assert.notEqual(saved.maskedHint, secret);
+
+    assert.equal(fs.existsSync(getCredentialsPath(stateRoot)), true);
+    assert.deepEqual(fs.readdirSync(stateRoot), ["credentials.json"]);
+    if (process.platform !== "win32") {
+      const mode = fs.statSync(getCredentialsPath(stateRoot)).mode & 0o777;
+      assert.equal(mode, 0o600);
+    }
+    assert.equal(getStoredApiKey("openai", stateRoot), secret);
+
+    const removed = deleteStoredApiKey("openai", stateRoot);
+    assert.deepEqual(removed, { configured: false, source: "none", maskedHint: "" });
+    assert.equal(getStoredApiKey("openai", stateRoot), null);
+
+    // Setting an empty key also deletes the stored credential.
+    setStoredApiKey("openai", secret, stateRoot);
+    const cleared = setStoredApiKey("openai", "   ", stateRoot);
+    assert.equal(cleared.configured, false);
+    assert.equal(getStoredApiKey("openai", stateRoot), null);
+
+    assert.throws(() => setStoredApiKey("", "x", stateRoot), /providerId is required/);
+    assert.throws(() => deleteStoredApiKey("", stateRoot), /providerId is required/);
+    assert.deepEqual(fs.readdirSync(stateRoot), ["credentials.json"]);
+  } finally {
+    rmDir(stateRoot);
+  }
+});
+
+await test("Config defaults & savePluginConfig validation, clamping and unknown key preservation", () => {
+  const tmp = mkTmp("pig-cfg-test-");
+  try {
+    const missingPath = path.join(tmp, "missing.json");
+    const defaults = loadPluginConfig(missingPath);
+    assert.equal(defaults.defaultProvider, "");
+    assert.equal(defaults.allowUnrestricted, false);
+    assert.equal(defaults.antigravityCodeEdit.mode, "ask");
+    assert.equal(defaults.reasoningEffort, "low");
+
+    const cfgPath = path.join(tmp, "config.json");
+    const saved = savePluginConfig(
+      {
+        maxStepsByEffort: { low: 0, high: 500, max: 50 },
+        timeoutSecByEffort: { low: 1, high: 99999, max: 600 },
+      },
+      cfgPath
+    );
+    assert.deepEqual(saved.maxStepsByEffort, { low: 1, high: 100, max: 50 });
+    assert.deepEqual(saved.timeoutSecByEffort, { low: 10, high: 3600, max: 600 });
+
+    // Three-state mode
     assert.equal(
-      runHook({
-        ...basePayload,
-        hookEventName: "PreToolUse",
-        toolCall: { name: "edit_file", args: { Path: "D:/repo/src/b.ts" } },
-      }).decision,
+      savePluginConfig({ antigravityCodeEdit: { mode: "strict" } }, cfgPath).antigravityCodeEdit
+        .mode,
+      "strict"
+    );
+    assert.equal(
+      savePluginConfig({ antigravityCodeEdit: { mode: "allow" } }, cfgPath).antigravityCodeEdit
+        .mode,
       "allow"
     );
     assert.equal(
-      runHook({
-        ...basePayload,
-        hookEventName: "PreToolUse",
-        lastUserInput: "再改别的",
-        toolCall: { name: "edit_file", args: { Path: "D:/repo/src/c.ts" } },
-      }).decision,
+      savePluginConfig({ antigravityCodeEdit: { mode: "ask" } }, cfgPath).antigravityCodeEdit.mode,
       "ask"
     );
-  } finally {
-    fs.rmSync(tmpArt, { recursive: true, force: true });
-  }
-});
-
-await test("Hook denies strict mode & installed pig-ravity dir, allows artifacts & docs/plans", () => {
-  assert.equal(
-    evaluateWriteDecision(
-      { toolCall: { name: "edit_file", args: { Path: "D:/repo/src/a.ts" } } },
-      { mode: "strict" }
-    ).decision,
-    "deny"
-  );
-
-  const pluginCfg = path.join(os.homedir(), ".gemini", "config", "plugins", "pig-ravity", "config.json");
-  assert.equal(
-    runHook({
-      hookEventName: "PreToolUse",
-      toolCall: { name: "write_file", args: { Path: pluginCfg } },
-    }).decision,
-    "deny"
-  );
-
-  const artDir = path.join(os.tmpdir(), "pig-art-ok");
-  assert.equal(
-    isAllowedWriteTarget(path.join(artDir, "scratch", "x.md"), { artifactDirectoryPath: artDir }),
-    true
-  );
-  assert.equal(
-    isAllowedWriteTarget("D:/repo/docs/plans/001.md", { artifactDirectoryPath: artDir }),
-    true
-  );
-});
-
-await test("Stop Hook writes cancel signal file on USER_CANCELED", () => {
-  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), "pig-stop-state-"));
-  try {
-    runHook(
-      {
-        hookEventName: "Stop",
-        conversationId: "conv-stop",
-        cwd: "D:/repo/demo",
-        terminationReason: "USER_CANCELED",
-      },
-      { PIG_STATE_DIR: tmpState }
+    assert.throws(
+      () => savePluginConfig({ antigravityCodeEdit: { mode: "yolo" } }, cfgPath),
+      /antigravityCodeEdit\.mode must be one of/
     );
-    const sigFile = path.join(tmpState, "cancel", "last-cancel.json");
-    assert.equal(fs.existsSync(sigFile), true);
-    const sig = JSON.parse(fs.readFileSync(sigFile, "utf8"));
-    assert.equal(sig.reason, "USER_CANCELED");
-    assert.equal(sig.cwd, "D:/repo/demo");
-    assert.equal(typeof sig.canceledAtMs, "number");
+    assert.throws(
+      () => savePluginConfig({ antigravityCodeEdit: "strict" }, cfgPath),
+      /antigravityCodeEdit must be an object/
+    );
+
+    // Unknown top-level keys preserved across saves
+    const raw = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    raw.customTopLevel = "keep-me";
+    raw.experimentalFlag = { enabled: true };
+    fs.writeFileSync(cfgPath, `${JSON.stringify(raw, null, 2)}\n`, "utf8");
+    savePluginConfig({ reasoningEffort: "high" }, cfgPath);
+    const afterRaw = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    assert.equal(afterRaw.customTopLevel, "keep-me");
+    assert.deepEqual(afterRaw.experimentalFlag, { enabled: true });
+    assert.equal(afterRaw.reasoningEffort, "high");
+
+    // Reject invalid customProviders
+    assert.throws(
+      () =>
+        savePluginConfig(
+          {
+            customProviders: {
+              badproto: {
+                baseUrl: "ftp://example.com/v1",
+                api: "openai-completions",
+                models: [{ id: "m1" }],
+              },
+            },
+          },
+          cfgPath
+        ),
+      /Invalid custom provider/
+    );
+    assert.throws(
+      () =>
+        savePluginConfig(
+          {
+            customProviders: {
+              badapi: {
+                baseUrl: "https://example.com/v1",
+                api: "bogus-api",
+                models: [{ id: "m1" }],
+              },
+            },
+          },
+          cfgPath
+        ),
+      /Invalid custom provider/
+    );
+    assert.throws(
+      () =>
+        savePluginConfig(
+          {
+            customProviders: {
+              nomodels: {
+                baseUrl: "https://example.com/v1",
+                api: "openai-completions",
+                models: [],
+              },
+            },
+          },
+          cfgPath
+        ),
+      /Invalid custom provider/
+    );
   } finally {
-    fs.rmSync(tmpState, { recursive: true, force: true });
+    rmDir(tmp);
   }
 });
 
-// 2. Scope guard (proactive tool check + forbidden commands + post-run Git rollback)
-await test("Proactive tool path guard blocks out-of-scope, ../ escape, and git commit/push", () => {
-  const cwd = "D:/repo";
-  const snap = { isGitRepo: false, repoRoot: null, cwdPrefix: "" };
+await test("Provider catalog discovers >=40 builtins and detects openai/opencode-go env vars", async () => {
+  const tmp = mkTmp("pig-catalog-test-");
+  try {
+    const cfg = loadPluginConfig(path.join(tmp, "missing.json"));
+    const catalog = await getFullProviderCatalog(cfg, { stateRoot: tmp });
+    assert.ok(catalog.length >= 40, `expected >=40 providers, got ${catalog.length}`);
 
-  assert.equal(isToolWritePathAllowed("src/a.ts", cwd, snap, ["src/a.ts"]).allowed, true);
-  assert.equal(isToolWritePathAllowed("src/sub/x.ts", cwd, snap, ["src/"]).allowed, true);
-  assert.equal(isToolWritePathAllowed("src/b.ts", cwd, snap, ["src/a.ts"]).allowed, false);
-  assert.equal(isToolWritePathAllowed("../outside.txt", cwd, snap, ["src/"], true).allowed, false);
+    const openai = catalog.find((p) => p.id === "openai");
+    assert.ok(openai, "openai provider missing from catalog");
+    assert.ok(
+      openai.envVars.includes("OPENAI_API_KEY"),
+      `openai envVars=${openai.envVars.join(",")}`
+    );
 
-  assert.equal(isForbiddenBashCommand("git commit -m 'hi'").forbidden, true);
-  assert.equal(isForbiddenBashCommand("git -C . push origin main").forbidden, true);
-  assert.equal(isForbiddenBashCommand("git diff --stat").forbidden, false);
+    const opencodeGo = catalog.find((p) => p.id === "opencode-go");
+    assert.ok(opencodeGo, "opencode-go provider missing from catalog");
+    assert.ok(
+      opencodeGo.envVars.includes("OPENCODE_API_KEY"),
+      `opencode-go envVars=${opencodeGo.envVars.join(",")}`
+    );
+    assert.ok(
+      opencodeGo.envVars.includes("OPENCODE_GO_API_KEY"),
+      `opencode-go envVars=${opencodeGo.envVars.join(",")}`
+    );
+  } finally {
+    rmDir(tmp);
+  }
 });
 
-await test("Post-run Git scope guard rolls back out-of-scope edits, untracked files, rename escape, and detects dirty tampering", () => {
-  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "pig-guard-test-"));
+await test("Custom openai-completions provider resolves and passes requireChatProvider", async () => {
+  const tmp = mkTmp("pig-custom-provider-test-");
   try {
-    git(tmpRepo, ["init"]);
-    git(tmpRepo, ["config", "core.autocrlf", "false"]);
-    git(tmpRepo, ["config", "user.email", "test@example.com"]);
-    git(tmpRepo, ["config", "user.name", "Test"]);
+    const cfgPath = path.join(tmp, "config.json");
+    const cfg = savePluginConfig(
+      {
+        customProviders: {
+          "my-local-llm": {
+            name: "My Local LLM",
+            baseUrl: "https://api.example.com/v1",
+            api: "openai-completions",
+            apiKeyEnv: "MY_LLM_API_KEY",
+            models: [
+              {
+                id: "my-model-1",
+                name: "My Model 1",
+                contextWindow: 32000,
+                maxTokens: 4096,
+              },
+            ],
+          },
+        },
+      },
+      cfgPath
+    );
+
+    const resolved = await resolvePiModel("my-local-llm", "my-model-1", cfg);
+    assert.ok(resolved.model, "expected resolved model");
+    assert.equal(resolved.model.id, "my-model-1");
+    assert.equal(resolved.model.provider, "my-local-llm");
+
+    let chatProvider = null;
+    assert.doesNotThrow(() => {
+      chatProvider = resolved.models.requireChatProvider(resolved.model);
+    });
+    assert.ok(chatProvider);
+    assert.equal(chatProvider.id, "my-local-llm");
+  } finally {
+    rmDir(tmp);
+  }
+});
+
+await test("rankRecommendedModels never fabricates unknown preferredModelId", () => {
+  const models = [
+    { id: "alpha", name: "Alpha" },
+    { id: "beta", name: "Beta" },
+  ];
+  const picked = rankRecommendedModels(models, 6, "ghost-model-id");
+  assert.deepEqual(
+    picked.map((m) => m.id),
+    ["alpha", "beta"]
+  );
+  assert.equal(picked.some((m) => m.id === "ghost-model-id"), false);
+
+  const withRealPreference = rankRecommendedModels(models, 6, "beta");
+  assert.equal(withRealPreference[0].id, "beta");
+});
+
+await test("resolveProviderApiKey prefers stored credential then falls back to env", () => {
+  const tmp = mkTmp("pig-key-resolve-test-");
+  const prevEnv = process.env.OPENAI_API_KEY;
+  try {
+    process.env.OPENAI_API_KEY = "env-key-1234567890abcdef";
+    const cfg = loadPluginConfig(path.join(tmp, "missing.json"));
+
+    const storedSecret = "stored-key-9876543210";
+    setStoredApiKey("openai", storedSecret, tmp);
+    const stored = resolveProviderApiKey("openai", cfg, { stateRoot: tmp });
+    assert.equal(stored.source, "stored");
+    assert.equal(stored.key, storedSecret);
+    assert.notEqual(stored.maskedHint, storedSecret);
+
+    deleteStoredApiKey("openai", tmp);
+    const env = resolveProviderApiKey("openai", cfg, { stateRoot: tmp });
+    assert.equal(env.source, "env:OPENAI_API_KEY");
+    assert.equal(env.key, "env-key-1234567890abcdef");
+  } finally {
+    if (prevEnv === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevEnv;
+    rmDir(tmp);
+  }
+});
+
+// ===========================================================================
+// 2. Single-plugin stats engine
+// ===========================================================================
+
+await test("aggregatePluginStats accurately summarizes new & legacy records across all ranges", () => {
+  const stateRoot = mkTmp("pig-stats-test-");
+  try {
+    const now = Date.now();
+    const HOUR = 60 * 60 * 1000;
+    const DAY = 24 * HOUR;
+    const baseCwd = path.join(os.tmpdir(), "pig-stats-projects");
+
+    const cwdAlpha = path.join(baseCwd, "proj-alpha");
+    const cwdBeta = path.join(baseCwd, "proj-beta");
+    const cwdGamma = path.join(baseCwd, "proj-gamma");
+
+    // R1: 10 minutes ago, ok
+    appendInvocationLedger(stateRoot, {
+      ts: now - 10 * 60 * 1000,
+      cwd: cwdAlpha,
+      provider: "prov-a",
+      model: "model-1",
+      reasoningEffort: "low",
+      readOnly: false,
+      steps: 4,
+      elapsedMs: 1000,
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 10,
+      cacheWriteTokens: 5,
+      costUsd: 0.001,
+      status: "0",
+    });
+    // R2: 2 hours ago, ok
+    appendInvocationLedger(stateRoot, {
+      ts: now - 2 * HOUR,
+      cwd: cwdAlpha,
+      provider: "prov-a",
+      model: "model-1",
+      steps: 6,
+      elapsedMs: 2000,
+      inputTokens: 200,
+      outputTokens: 100,
+      costUsd: 0.002,
+      status: "0",
+    });
+    // R3: 3 days ago, MAX_STEPS_REACHED
+    appendInvocationLedger(stateRoot, {
+      ts: now - 3 * DAY,
+      cwd: cwdBeta,
+      provider: "prov-b",
+      model: "model-2",
+      steps: 10,
+      elapsedMs: 3000,
+      inputTokens: 300,
+      outputTokens: 150,
+      costUsd: 0.003,
+      status: "MAX_STEPS_REACHED",
+    });
+    // R4: 10 days ago, error, elapsed 0 is excluded from avgElapsedMs
+    appendInvocationLedger(stateRoot, {
+      ts: now - 10 * DAY,
+      cwd: cwdGamma,
+      provider: "prov-a",
+      model: "model-3",
+      steps: 2,
+      elapsedMs: 0,
+      inputTokens: 50,
+      outputTokens: 25,
+      costUsd: 0.0005,
+      status: "ERROR",
+    });
+
+    const ledgerPath = getLedgerPath(stateRoot);
+    // Legacy format records (only ts + exitCode)
+    fs.appendFileSync(
+      ledgerPath,
+      `${JSON.stringify({ ts: now - 1 * HOUR, exitCode: 0 })}\n`,
+      "utf8"
+    );
+    fs.appendFileSync(
+      ledgerPath,
+      `${JSON.stringify({ ts: now - 40 * DAY, exitCode: 1 })}\n`,
+      "utf8"
+    );
+
+    // 24h
+    const s24 = aggregatePluginStats(stateRoot, { range: "24h", nowMs: now });
+    assert.equal(s24.range, "24h");
+    assert.equal(s24.series.length, 24);
+    assert.equal(s24.summary.runs, 3);
+    assert.equal(s24.summary.okRuns, 3);
+    assert.equal(s24.summary.successRate, 100);
+    assert.equal(s24.summary.inputTokens, 300);
+    assert.equal(s24.summary.outputTokens, 150);
+    assert.equal(s24.summary.totalTokens, 450);
+    assert.equal(s24.summary.cacheReadTokens, 10);
+    assert.equal(s24.summary.cacheWriteTokens, 5);
+    approx(s24.summary.costUsd, 0.003);
+    assert.equal(s24.summary.avgElapsedMs, 1500);
+    assert.equal(s24.summary.avgSteps, 5);
+    assert.equal(
+      s24.series.reduce((acc, b) => acc + b.runs, 0),
+      s24.summary.runs
+    );
+    assert.equal(s24.windows.h5.runs, 3);
+    assert.equal(s24.windows.h5.totalTokens, 450);
+    assert.equal(s24.windows.d7.runs, 4);
+    assert.equal(s24.windows.d30.runs, 5);
+    approx(s24.windows.d30.costUsd, 0.0065);
+
+    // 7d
+    const s7 = aggregatePluginStats(stateRoot, { range: "7d", nowMs: now });
+    assert.equal(s7.series.length, 7);
+    assert.equal(s7.summary.runs, 4);
+    assert.equal(s7.summary.okRuns, 3);
+    assert.equal(s7.summary.warnRuns, 1);
+    assert.equal(s7.summary.errorRuns, 0);
+    assert.equal(s7.summary.successRate, 75);
+    assert.equal(s7.summary.totalTokens, 900);
+    approx(s7.summary.costUsd, 0.006);
+    assert.equal(s7.summary.avgElapsedMs, 2000);
+    assert.equal(s7.summary.avgSteps, 6.7);
+    assert.equal(
+      s7.series.reduce((acc, b) => acc + b.runs, 0),
+      s7.summary.runs
+    );
+    assert.equal(s7.recent.length, 4);
+    assert.equal(s7.recent[0].project, "proj-alpha");
+    assert.equal(s7.recent[0].model, "model-1");
+    assert.equal(s7.recent[1].totalTokens, 0);
+    assert.equal(s7.recent[1].status, "0");
+
+    // 30d
+    const s30 = aggregatePluginStats(stateRoot, { range: "30d", nowMs: now });
+    assert.equal(s30.series.length, 30);
+    assert.equal(s30.summary.runs, 5);
+    assert.equal(s30.summary.okRuns, 3);
+    assert.equal(s30.summary.warnRuns, 1);
+    assert.equal(s30.summary.errorRuns, 1);
+    assert.equal(s30.summary.successRate, 60);
+    assert.equal(s30.summary.inputTokens, 650);
+    assert.equal(s30.summary.outputTokens, 325);
+    assert.equal(s30.summary.totalTokens, 975);
+    approx(s30.summary.costUsd, 0.0065);
+    assert.equal(s30.summary.avgElapsedMs, 2000);
+    assert.equal(s30.summary.avgSteps, 5.5);
+    assert.equal(s30.recent.length, 5);
+    assert.equal(
+      s30.series.reduce((acc, b) => acc + b.runs, 0),
+      s30.summary.runs
+    );
+
+    const m1 = s30.byModel.find((m) => m.model === "model-1");
+    assert.ok(m1);
+    assert.equal(m1.provider, "prov-a");
+    assert.equal(m1.runs, 2);
+    assert.equal(m1.totalTokens, 450);
+    approx(m1.costUsd, 0.003);
+
+    const m2 = s30.byModel.find((m) => m.model === "model-2");
+    assert.ok(m2);
+    assert.equal(m2.runs, 1);
+    assert.equal(m2.totalTokens, 450);
+
+    const m3 = s30.byModel.find((m) => m.model === "model-3");
+    assert.ok(m3);
+    assert.equal(m3.totalTokens, 75);
+
+    const pa = s30.byProvider.find((p) => p.provider === "prov-a");
+    assert.ok(pa);
+    assert.equal(pa.runs, 3);
+    assert.equal(pa.totalTokens, 525);
+    approx(pa.costUsd, 0.0035);
+
+    const pb = s30.byProvider.find((p) => p.provider === "prov-b");
+    assert.ok(pb);
+    assert.equal(pb.runs, 1);
+    assert.equal(pb.totalTokens, 450);
+
+    const projAlpha = s30.byProject.find((p) => p.project === "proj-alpha");
+    assert.ok(projAlpha);
+    assert.equal(projAlpha.runs, 2);
+    assert.equal(projAlpha.totalTokens, 450);
+    const projBeta = s30.byProject.find((p) => p.project === "proj-beta");
+    assert.ok(projBeta);
+    assert.equal(projBeta.runs, 1);
+    const legacyProject = s30.byProject.find((p) => p.project === "");
+    assert.ok(legacyProject);
+    assert.equal(legacyProject.runs, 1);
+    assert.equal(legacyProject.totalTokens, 0);
+
+    // all
+    const sAll = aggregatePluginStats(stateRoot, { range: "all", nowMs: now });
+    assert.ok(sAll.series.length >= 40 && sAll.series.length <= 42);
+    assert.equal(sAll.summary.runs, 6);
+    assert.equal(sAll.summary.okRuns, 3);
+    assert.equal(sAll.summary.warnRuns, 1);
+    assert.equal(sAll.summary.errorRuns, 2);
+    assert.equal(sAll.summary.successRate, 50);
+    assert.equal(sAll.summary.totalTokens, 975);
+    approx(sAll.summary.costUsd, 0.0065);
+    assert.equal(sAll.summary.avgElapsedMs, 2000);
+    assert.equal(sAll.summary.avgSteps, 5.5);
+    assert.equal(
+      sAll.series.reduce((acc, b) => acc + b.runs, 0),
+      sAll.summary.runs
+    );
+    assert.equal(sAll.windows.h5.runs, 3);
+    assert.equal(sAll.windows.d7.runs, 4);
+    assert.equal(sAll.windows.d30.runs, 5);
+  } finally {
+    rmDir(stateRoot);
+  }
+});
+
+await test("rotateLedgerIfNeeded rotates over-size ledgers, prunes >180d records, and keeps cache consistent", () => {
+  const stateRoot = mkTmp("pig-rotate-test-");
+  try {
+    const now = Date.now();
+    const DAY = 24 * 60 * 60 * 1000;
+    const ledgerPath = getLedgerPath(stateRoot);
+    const archivePath = `${ledgerPath}.1`;
+
+    const oldRecord = {
+      ts: now - 200 * DAY,
+      provider: "old-prov",
+      model: "old-model",
+      inputTokens: 999,
+      status: "0",
+    };
+    const recentRecord = {
+      ts: now - 10 * DAY,
+      provider: "new-prov",
+      model: "new-model",
+      inputTokens: 100,
+      status: "0",
+    };
+    fs.writeFileSync(
+      ledgerPath,
+      `${JSON.stringify(oldRecord)}\n${JSON.stringify(recentRecord)}\n{broken-json\n`,
+      "utf8"
+    );
+
+    // Populates the in-process mtime/size cache.
+    const before = aggregatePluginStats(stateRoot, { range: "all", nowMs: now });
+    assert.equal(before.summary.runs, 2);
+    assert.equal(before.summary.inputTokens, 1099);
+
+    assert.equal(rotateLedgerIfNeeded(stateRoot, now, 10), true);
+    assert.equal(fs.existsSync(archivePath), true);
+    assert.equal(fs.readFileSync(ledgerPath, "utf8"), "");
+    const archived = fs
+      .readFileSync(archivePath, "utf8")
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    assert.equal(archived.length, 1);
+    const archivedRecord = JSON.parse(archived[0]);
+    assert.equal(archivedRecord.provider, "new-prov");
+    assert.equal(archivedRecord.ts, recentRecord.ts);
+    assert.equal(fs.readFileSync(archivePath, "utf8").includes("old-model"), false);
+    assert.equal(fs.readFileSync(archivePath, "utf8").includes("broken-json"), false);
+
+    // Rotation invalidated the cache: only the retained archive record remains.
+    const afterRotate = aggregatePluginStats(stateRoot, { range: "all", nowMs: now });
+    assert.equal(afterRotate.summary.runs, 1);
+    assert.equal(afterRotate.summary.inputTokens, 100);
+
+    // Re-checking an empty (now below threshold) ledger is a no-op.
+    assert.equal(rotateLedgerIfNeeded(stateRoot, now, 10), false);
+
+    // Appending a new record changes the cache signature and is observed.
+    appendInvocationLedger(stateRoot, {
+      ts: now - 1000,
+      provider: "newer-prov",
+      model: "newer-model",
+      inputTokens: 50,
+      status: "0",
+    });
+    const afterAppend = aggregatePluginStats(stateRoot, { range: "all", nowMs: now });
+    assert.equal(afterAppend.summary.runs, 2);
+    assert.equal(afterAppend.summary.inputTokens, 150);
+  } finally {
+    rmDir(stateRoot);
+  }
+});
+
+// ===========================================================================
+// 3. Scope guard, Git rollback & lock
+// ===========================================================================
+
+await test("isToolWritePathAllowed enforces whitelist, traversal and subdir root disambiguation", () => {
+  const base = mkTmp("pig-scope-test-");
+  try {
+    const subDir = path.join(base, "sub");
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.mkdirSync(path.join(base, "src", "sub"), { recursive: true });
+
+    const flatSnap = { isGitRepo: false, repoRoot: null, cwdPrefix: "" };
+    assert.equal(isToolWritePathAllowed("src/a.ts", base, flatSnap, ["src/a.ts"]).allowed, true);
+    assert.equal(isToolWritePathAllowed("src/sub/x.ts", base, flatSnap, ["src/"]).allowed, true);
+    assert.equal(isToolWritePathAllowed("src/b.ts", base, flatSnap, ["src/a.ts"]).allowed, false);
+    assert.equal(
+      isToolWritePathAllowed("../outside.txt", base, flatSnap, ["src/"], true).allowed,
+      false
+    );
+    assert.equal(isToolWritePathAllowed("", base, flatSnap, ["src/"]).allowed, false);
+    assert.equal(isToolWritePathAllowed("src/a.ts", base, flatSnap, []).allowed, false);
+    assert.equal(
+      isToolWritePathAllowed("src/b.ts", base, flatSnap, ["src/a.ts"], true).allowed,
+      true
+    );
+
+    const gitSubSnap = { isGitRepo: true, repoRoot: base, cwdPrefix: "sub" };
+    const rootPkg = isToolWritePathAllowed("package.json", subDir, gitSubSnap, ["package.json"]);
+    assert.equal(rootPkg.allowed, true);
+    assert.equal(rootPkg.relPath, "sub/package.json");
+
+    const escapePkg = isToolWritePathAllowed(
+      "../package.json",
+      subDir,
+      gitSubSnap,
+      ["package.json"]
+    );
+    assert.equal(escapePkg.allowed, false);
+  } finally {
+    rmDir(base);
+  }
+});
+
+await test("isForbiddenBashCommand blocks history/destructive git commands and allows read-only ones", () => {
+  const forbidden = [
+    "git commit -m 'hi'",
+    "git push origin main",
+    "git -C . push origin main",
+    "git reset --hard HEAD~1",
+    "git checkout -- src/a.ts",
+    "git clean -fd",
+    "git commit-tree abc123 -m msg",
+    "git update-ref refs/heads/main abc",
+  ];
+  for (const cmd of forbidden) {
+    assert.equal(isForbiddenBashCommand(cmd).forbidden, true, `expected forbidden: ${cmd}`);
+  }
+  const allowed = ["git status", "git diff --stat", "git log --oneline -5"];
+  for (const cmd of allowed) {
+    assert.equal(isForbiddenBashCommand(cmd).forbidden, false, `expected allowed: ${cmd}`);
+  }
+});
+
+await test("enforceScopeAndRollback reverts escapes, restores renames, and detects pre-existing tampering", () => {
+  const tmpRepo = mkTmp("pig-guard-test-");
+  try {
+    initGitRepo(tmpRepo);
     fs.writeFileSync(path.join(tmpRepo, "allowed.txt"), "v1\n");
     fs.writeFileSync(path.join(tmpRepo, "outside.txt"), "orig\n");
     fs.writeFileSync(path.join(tmpRepo, "predirty-untouched.txt"), "base\n");
     fs.writeFileSync(path.join(tmpRepo, "predirty-tampered.txt"), "base\n");
+    fs.writeFileSync(path.join(tmpRepo, "predirty-reverted.txt"), "base\n");
     fs.writeFileSync(path.join(tmpRepo, "rename-src.txt"), "secret\n");
     git(tmpRepo, ["add", "."]);
     git(tmpRepo, ["commit", "-m", "init"]);
 
     fs.writeFileSync(path.join(tmpRepo, "predirty-untouched.txt"), "user-edit\n");
     fs.writeFileSync(path.join(tmpRepo, "predirty-tampered.txt"), "user-edit\n");
+    fs.writeFileSync(path.join(tmpRepo, "predirty-reverted.txt"), "user-edit\n");
 
     const snap = captureRepoSnapshot(tmpRepo);
+    assert.equal(snap.isGitRepo, true);
+
+    // Simulated worker actions
     fs.writeFileSync(path.join(tmpRepo, "allowed.txt"), "v2\n");
     fs.writeFileSync(path.join(tmpRepo, "outside.txt"), "bad\n");
     fs.writeFileSync(path.join(tmpRepo, "sneaky.txt"), "untracked\n");
     fs.writeFileSync(path.join(tmpRepo, "predirty-tampered.txt"), "tampered\n");
     git(tmpRepo, ["mv", "rename-src.txt", "allowed-renamed.txt"]);
+    // Pre-existing dirty tracked file wiped via git checkout
+    git(tmpRepo, ["checkout", "--", "predirty-reverted.txt"]);
 
     const res = enforceScopeAndRollback(snap, ["allowed.txt", "allowed-renamed.txt"], false);
     assert.equal(res.checked, true);
@@ -198,34 +775,1204 @@ await test("Post-run Git scope guard rolls back out-of-scope edits, untracked fi
     assert.equal(fs.existsSync(path.join(tmpRepo, "sneaky.txt")), false);
     assert.equal(fs.existsSync(path.join(tmpRepo, "rename-src.txt")), true);
     assert.equal(fs.existsSync(path.join(tmpRepo, "allowed-renamed.txt")), false);
-    assert.equal(res.modifiedPreExisting.some((x) => x.includes("predirty-tampered.txt")), true);
-    assert.equal(res.modifiedPreExisting.some((x) => x.includes("predirty-untouched.txt")), false);
+    assert.equal(
+      res.modifiedPreExisting.some((x) => x.includes("predirty-tampered.txt")),
+      true
+    );
+    assert.equal(
+      res.modifiedPreExisting.some((x) => x.includes("predirty-untouched.txt")),
+      false
+    );
+    assert.equal(
+      res.modifiedPreExisting.some((x) => x.includes("predirty-reverted.txt")),
+      true
+    );
   } finally {
-    fs.rmSync(tmpRepo, { recursive: true, force: true });
+    rmDir(tmpRepo);
   }
 });
 
-await test("Lock recovers stale dead PID and rejects live PID", () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pig-lock-test-"));
+await test("enforceScopeAndRollback detects deletion of a pre-existing untracked file", () => {
+  const tmpRepo = mkTmp("pig-guard-untracked-test-");
+  try {
+    initGitRepo(tmpRepo);
+    fs.writeFileSync(path.join(tmpRepo, "tracked.txt"), "base\n");
+    git(tmpRepo, ["add", "."]);
+    git(tmpRepo, ["commit", "-m", "init"]);
+
+    const untracked = path.join(tmpRepo, "pre-existing-untracked.txt");
+    fs.writeFileSync(untracked, "keep-me\n");
+
+    const snap = captureRepoSnapshot(tmpRepo);
+    assert.equal(snap.statusMap.get("pre-existing-untracked.txt"), "??");
+
+    fs.rmSync(untracked, { force: true });
+
+    const res = enforceScopeAndRollback(snap, ["tracked.txt"], false);
+    assert.equal(res.checked, true);
+    assert.equal(
+      res.modifiedPreExisting.some((x) => x.includes("pre-existing-untracked.txt")),
+      true
+    );
+  } finally {
+    rmDir(tmpRepo);
+  }
+});
+
+await test("acquireLockWithStaleRecovery recovers dead PID locks and rejects live PID locks", () => {
+  const tmpDir = mkTmp("pig-lock-test-");
   const lockPath = path.join(tmpDir, "lock");
   try {
-    fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999, startedAt: new Date().toISOString() }));
+    const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"], {
+      encoding: "utf8",
+    });
+    const deadPid = dead.pid;
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({ pid: deadPid, startedAt: new Date().toISOString() }),
+      "utf8"
+    );
     const r1 = acquireLockWithStaleRecovery(lockPath);
     assert.equal(r1.acquired, true);
     assert.equal(r1.recoveredStale, true);
     const r2 = acquireLockWithStaleRecovery(lockPath);
     assert.equal(r2.acquired, false);
+    assert.match(r2.reason, /busy: another pig_run execution/);
   } finally {
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    rmDir(tmpDir);
   }
 });
 
-// 3. Logger rolling cap & secret redaction
-await test("Logger rotates under size cap, redacts secrets, and prunes old files", () => {
-  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), "pig-log-test-"));
+// ===========================================================================
+// 4. Worker end-to-end with mock Agent/models
+// ===========================================================================
+
+function makeWorkerModel(id = "mock-model") {
+  return {
+    id,
+    name: id,
+    provider: "mock-prov",
+    api: "openai-completions",
+    baseUrl: "https://example.invalid/v1",
+    reasoning: true,
+    input: ["text"],
+    cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 8192,
+    maxTokens: 1024,
+  };
+}
+
+function createMockModels(model) {
+  return {
+    getProviders: () => [{ id: model.provider, name: "Mock Provider" }],
+    getProvider: (id) =>
+      id === model.provider
+        ? {
+            id,
+            getModels: () => [model],
+            getDefaultModelId: () => model.id,
+          }
+        : null,
+    getModels: (id) => (id === model.provider ? [model] : []),
+    getModel: (pid, mid) =>
+      pid === model.provider && mid === model.id ? model : null,
+    checkProviderAuth: async () => false,
+    checkAuth: async () => false,
+  };
+}
+
+function makeMockCoding() {
+  return {
+    createReadOnlyTools: () => [
+      { name: "read" },
+      { name: "grep" },
+      { name: "find" },
+      { name: "ls" },
+    ],
+    createReadTool: () => ({ name: "read" }),
+    createEditTool: () => ({ name: "edit" }),
+    createWriteTool: () => ({ name: "write" }),
+    createBashTool: () => ({ name: "bash" }),
+    createPowerShellTool: () => ({ name: "powershell" }),
+    createGrepTool: () => ({ name: "grep" }),
+    createFindTool: () => ({ name: "find" }),
+    createLsTool: () => ({ name: "ls" }),
+  };
+}
+
+function createMockAgentClass({ onPrompt, captured } = {}) {
+  return class MockAgent {
+    constructor(options) {
+      this.options = options;
+      this.state = { messages: [] };
+      this.aborted = false;
+      if (captured) captured.options = options;
+    }
+    subscribe() {
+      return () => {};
+    }
+    abort() {
+      this.aborted = true;
+    }
+    async prompt(promptText) {
+      if (onPrompt) await onPrompt(this, promptText);
+      const usage = {
+        input: 100,
+        output: 50,
+        cacheRead: 10,
+        cacheWrite: 5,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      };
+      const message = {
+        role: "assistant",
+        content: [{ type: "text", text: "mock step complete" }],
+        usage,
+        stopReason: "stop",
+      };
+      this.state.messages.push(message);
+      if (typeof this.options.finishTurn === "function") {
+        await this.options.finishTurn({ message, toolResults: [] });
+      }
+      return "done";
+    }
+  };
+}
+
+function makeWorkerDeps({
+  model = makeWorkerModel(),
+  mockModels,
+  Agent,
+  coding,
+  getPiModels,
+  getBuiltinProviderEnvMap,
+  resolveProviderApiKey: resolveKeyOverride,
+  resolvePiModel: resolveModelOverride,
+  captureRepoSnapshot: captureSnapshotOverride,
+  enforceScopeAndRollback: enforceRollbackOverride,
+} = {}) {
+  const m = model;
+  const models = mockModels || createMockModels(m);
+  return {
+    getPiModels: getPiModels || (async () => models),
+    getBuiltinProviderEnvMap:
+      getBuiltinProviderEnvMap || (async () => new Map([[m.provider, ["MOCK_API_KEY"]]])),
+    resolveProviderApiKey:
+      resolveKeyOverride ||
+      (() => ({
+        key: "test-key-1234567890",
+        source: "test",
+        maskedHint: "test...7890",
+        envCandidates: ["MOCK_API_KEY"],
+      })),
+    resolvePiModel:
+      resolveModelOverride ||
+      (async (pid, mid) => ({
+        models,
+        model: pid === m.provider && mid === m.id ? m : null,
+        supportedThinkingLevels: ["low", "high"],
+      })),
+    captureRepoSnapshot:
+      captureSnapshotOverride ||
+      (() => ({
+        isGitRepo: false,
+        repoRoot: null,
+        cwdPrefix: "",
+        statusMap: null,
+        dirtyHashes: null,
+      })),
+    enforceScopeAndRollback:
+      enforceRollbackOverride ||
+      (() => ({
+        checked: false,
+        reason: "not_a_git_repo",
+        rolledBack: [],
+        modifiedPreExisting: [],
+        restoreFailed: [],
+        keptAllowed: [],
+      })),
+    Agent: Agent || createMockAgentClass(),
+    coding: coding || makeMockCoding(),
+  };
+}
+
+function computeRepoStateDir(stateRoot, lockRoot) {
+  const resolved = path.resolve(lockRoot);
+  let key = resolved.replaceAll("\\", "/").replace(/\/+$/, "");
+  if (process.platform === "win32" || process.platform === "darwin") {
+    key = key.toLowerCase();
+  }
+  const hash = crypto.createHash("sha1").update(key).digest("hex").slice(0, 12);
+  const slug = path.basename(resolved).replace(/[^a-zA-Z0-9._-]/g, "_") || "repo";
+  return path.join(stateRoot, "repos", `${slug}-${hash}`);
+}
+
+await test("Worker read_only mounts only read/grep/find/ls and writes new-format ledger entry", async () => {
+  const tmp = mkTmp("pig-worker-ro-test-");
+  const stateRoot = mkTmp("pig-worker-ro-state-");
+  try {
+    const captured = {};
+    const model = makeWorkerModel();
+    const deps = makeWorkerDeps({
+      model,
+      Agent: createMockAgentClass({ captured }),
+    });
+    const res = await runPiWorkerTask(
+      {
+        task: "Inspect repository",
+        provider: "mock-prov",
+        model: "mock-model",
+        read_only: true,
+        cwd: tmp,
+      },
+      { stateRoot, logger: { info() {}, warn() {}, error() {} }, deps }
+    );
+
+    assert.equal(res.isError, false);
+    assert.match(res.content[0].text, /status: 0/);
+
+    const tools = captured.options?.initialState?.tools || [];
+    const toolNames = tools.map((t) => t.name);
+    assert.deepEqual(toolNames, ["read", "grep", "find", "ls"]);
+    assert.equal(toolNames.includes("bash"), false);
+    assert.equal(toolNames.includes("powershell"), false);
+
+    const ledgerLines = fs
+      .readFileSync(getLedgerPath(stateRoot), "utf8")
+      .split(/\r?\n/)
+      .filter(Boolean);
+    assert.ok(ledgerLines.length >= 1);
+    const last = JSON.parse(ledgerLines[ledgerLines.length - 1]);
+    assert.equal(last.readOnly, true);
+    assert.equal(last.provider, "mock-prov");
+    assert.equal(last.model, "mock-model");
+    assert.equal(last.status, "0");
+    assert.equal(last.steps, 1);
+    assert.equal(typeof last.elapsedMs, "number");
+    assert.equal(typeof last.costUsd, "number");
+    assert.ok(last.costUsd > 0);
+    assert.equal(last.inputTokens, 115);
+    assert.equal(last.outputTokens, 50);
+    assert.equal(last.cacheReadTokens, 10);
+    assert.equal(last.cacheWriteTokens, 5);
+  } finally {
+    rmDir(tmp);
+    rmDir(stateRoot);
+  }
+});
+
+await test("Worker rejects disallowed arguments and missing provider configuration", async () => {
+  const tmp = mkTmp("pig-worker-validate-test-");
+  const stateRoot = mkTmp("pig-worker-validate-state-");
+  try {
+    const restricted = await runPiWorkerTask(
+      {
+        task: "Try unrestricted",
+        allow_unrestricted: true,
+        allowed_files: ["a.txt"],
+        provider: "mock-prov",
+        model: "mock-model",
+        cwd: tmp,
+      },
+      { stateRoot, deps: makeWorkerDeps() }
+    );
+    assert.equal(restricted.isError, true);
+    assert.match(restricted.content[0].text, /ALLOW_UNRESTRICTED_DISABLED/);
+
+    const badBool = await runPiWorkerTask(
+      { task: "Bad bool", read_only: "false", cwd: tmp },
+      { stateRoot, deps: makeWorkerDeps() }
+    );
+    assert.equal(badBool.isError, true);
+    assert.match(badBool.content[0].text, /read_only must be a boolean/);
+
+    const noProvider = await runPiWorkerTask(
+      { task: "No provider", read_only: true, cwd: tmp },
+      { stateRoot, deps: makeWorkerDeps() }
+    );
+    assert.equal(noProvider.isError, true);
+    assert.match(noProvider.content[0].text, /NO_PROVIDER_CONFIGURED/);
+  } finally {
+    rmDir(tmp);
+    rmDir(stateRoot);
+  }
+});
+
+await test("Worker clamps huge timeout_sec instead of overflowing to immediate timeout", async () => {
+  const tmp = mkTmp("pig-worker-timeout-test-");
+  const stateRoot = mkTmp("pig-worker-timeout-state-");
+  try {
+    let startFields = null;
+    const logger = {
+      info(event, fields) {
+        if (event === "pig_run.start") startFields = fields;
+      },
+      warn() {},
+      error() {},
+    };
+    const res = await runPiWorkerTask(
+      {
+        task: "Clamp timeout",
+        provider: "mock-prov",
+        model: "mock-model",
+        read_only: true,
+        timeout_sec: 999999999,
+        cwd: tmp,
+      },
+      { stateRoot, logger, deps: makeWorkerDeps() }
+    );
+    assert.equal(res.isError, false);
+    assert.match(res.content[0].text, /status: 0/);
+    assert.ok(startFields, "expected pig_run.start log");
+    assert.equal(startFields.timeoutSec, 3600);
+  } finally {
+    rmDir(tmp);
+    rmDir(stateRoot);
+  }
+});
+
+await test("Worker keeps lock held during rollback, releases it afterward, and never leaks on exception", async () => {
+  const tmp = mkTmp("pig-worker-lock-test-");
+  const stateRoot = mkTmp("pig-worker-lock-state-");
+  try {
+    const lockRoot = canonicalRealpath(tmp);
+    const lockPath = path.join(computeRepoStateDir(stateRoot, lockRoot), "lock");
+
+    let lockDuringRun = false;
+    let lockDuringRollback = false;
+    const model = makeWorkerModel();
+    const Agent = createMockAgentClass({
+      onPrompt: async () => {
+        lockDuringRun = fs.existsSync(lockPath);
+      },
+    });
+    const res = await runPiWorkerTask(
+      {
+        task: "Write allowed file",
+        provider: "mock-prov",
+        model: "mock-model",
+        allowed_files: ["allowed.txt"],
+        cwd: tmp,
+      },
+      {
+        stateRoot,
+        deps: makeWorkerDeps({
+          model,
+          Agent,
+          enforceScopeAndRollback: () => {
+            lockDuringRollback = fs.existsSync(lockPath);
+            return {
+              checked: false,
+              reason: "not_a_git_repo",
+              rolledBack: [],
+              modifiedPreExisting: [],
+              restoreFailed: [],
+              keptAllowed: [],
+            };
+          },
+        }),
+      }
+    );
+    assert.equal(res.isError, false);
+    assert.equal(lockDuringRun, true, "lock must be held during worker execution");
+    assert.equal(lockDuringRollback, true, "lock must be held while rollback runs");
+    assert.equal(fs.existsSync(lockPath), false, "lock must be released after completion");
+
+    // Exception thrown during execution must not leak the lock.
+    let threw = false;
+    try {
+      await runPiWorkerTask(
+        {
+          task: "Throw during rollback",
+          provider: "mock-prov",
+          model: "mock-model",
+          allowed_files: ["allowed.txt"],
+          cwd: tmp,
+        },
+        {
+          stateRoot,
+          deps: makeWorkerDeps({
+            model,
+            enforceScopeAndRollback: () => {
+              throw new Error("rollback boom");
+            },
+          }),
+        }
+      );
+    } catch (err) {
+      threw = true;
+      assert.match(err.message, /rollback boom/);
+    }
+    assert.equal(threw, true);
+    assert.equal(fs.existsSync(lockPath), false, "lock must not leak after exception");
+    const settled = await waitForActiveWorkersShutdown(1000);
+    assert.equal(settled, true);
+  } finally {
+    rmDir(tmp);
+    rmDir(stateRoot);
+  }
+});
+
+await test("Worker shares the same repo lock between repo root and repo/sub", async () => {
+  const tmpRepo = mkTmp("pig-worker-shared-lock-repo-");
+  const stateRoot = mkTmp("pig-worker-shared-lock-state-");
+  let releaseGate = null;
+  let firstPromise = null;
+  try {
+    initGitRepo(tmpRepo);
+    fs.writeFileSync(path.join(tmpRepo, "seed.txt"), "seed\n");
+    const subDir = path.join(tmpRepo, "sub");
+    fs.mkdirSync(subDir, { recursive: true });
+
+    let markStarted;
+    const started = new Promise((resolve) => {
+      markStarted = resolve;
+    });
+    const gate = new Promise((resolve) => {
+      releaseGate = resolve;
+    });
+    const model = makeWorkerModel();
+    const Agent1 = createMockAgentClass({
+      onPrompt: async () => {
+        markStarted();
+        await gate;
+      },
+    });
+    firstPromise = runPiWorkerTask(
+      {
+        task: "Hold repo lock",
+        provider: "mock-prov",
+        model: "mock-model",
+        read_only: true,
+        cwd: tmpRepo,
+      },
+      {
+        stateRoot,
+        deps: makeWorkerDeps({
+          model,
+          Agent: Agent1,
+          captureRepoSnapshot,
+          enforceScopeAndRollback,
+        }),
+      }
+    );
+    await started;
+
+    const lockRoot = canonicalRealpath(tmpRepo);
+    const lockPath = path.join(computeRepoStateDir(stateRoot, lockRoot), "lock");
+    assert.equal(fs.existsSync(lockPath), true, "root worker should hold the repo lock");
+
+    const subResult = await runPiWorkerTask(
+      {
+        task: "Subdir should be busy",
+        provider: "mock-prov",
+        model: "mock-model",
+        read_only: true,
+        cwd: subDir,
+      },
+      {
+        stateRoot,
+        deps: makeWorkerDeps({
+          model,
+          captureRepoSnapshot,
+          enforceScopeAndRollback,
+        }),
+      }
+    );
+    assert.equal(subResult.isError, true);
+    assert.match(subResult.content[0].text, /busy: another pig_run execution/);
+
+    releaseGate();
+    releaseGate = null;
+    const firstResult = await firstPromise;
+    firstPromise = null;
+    assert.equal(firstResult.isError, false);
+    assert.match(firstResult.content[0].text, /status: 0/);
+    assert.equal(fs.existsSync(lockPath), false);
+  } finally {
+    if (releaseGate) releaseGate();
+    if (firstPromise) {
+      try {
+        await firstPromise;
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+    rmDir(tmpRepo);
+    rmDir(stateRoot);
+  }
+});
+
+await test("Worker escalates git_status_failed to SCOPE_CHECK_FAILED error result", async () => {
+  const tmpRepo = mkTmp("pig-worker-status-fail-");
+  const stateRoot = mkTmp("pig-worker-status-fail-state-");
+  try {
+    const root = canonicalRealpath(tmpRepo);
+    const snapshot = {
+      isGitRepo: true,
+      repoRoot: root,
+      cwdPrefix: "",
+      statusMap: null,
+      dirtyHashes: null,
+      gitStatusError: "simulated git status failure",
+    };
+    const res = await runPiWorkerTask(
+      {
+        task: "Write something",
+        provider: "mock-prov",
+        model: "mock-model",
+        allowed_files: ["allowed.txt"],
+        cwd: tmpRepo,
+      },
+      {
+        stateRoot,
+        deps: makeWorkerDeps({
+          model: makeWorkerModel(),
+          captureRepoSnapshot: () => snapshot,
+          enforceScopeAndRollback,
+        }),
+      }
+    );
+    assert.equal(res.isError, true);
+    const text = res.content[0].text;
+    assert.match(text, /status: SCOPE_CHECK_FAILED/);
+    assert.match(text, /SCOPE_CHECK_FAILED/);
+    assert.equal(text.includes("status: 0"), false);
+  } finally {
+    rmDir(tmpRepo);
+    rmDir(stateRoot);
+  }
+});
+
+// ===========================================================================
+// 5. Async repo map
+// ===========================================================================
+
+await test("generateRepoMap uses git ls-files, nested .gitignore, cache, versioning, and subdir pruning", async () => {
+  const tmpRepo = mkTmp("pig-map-git-test-");
+  const tmpState = mkTmp("pig-map-git-state-");
+  const tmpNonGit = mkTmp("pig-map-nongit-test-");
+  const tmpNonGitState = mkTmp("pig-map-nongit-state-");
+  try {
+    initGitRepo(tmpRepo);
+    fs.writeFileSync(
+      path.join(tmpRepo, ".gitignore"),
+      "ignored_dir/\n*.secret.ts\n",
+      "utf8"
+    );
+    fs.mkdirSync(path.join(tmpRepo, "src"), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, "ignored_dir"), { recursive: true });
+    fs.mkdirSync(path.join(tmpRepo, "sub"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpRepo, "src", "auth.ts"),
+      "export interface User { id: string }\nexport async function login(u: User) {}\nexport class AuthService {}\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, "src", "worker.py"),
+      "class Runner:\n  pass\ndef run_task():\n  pass\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, "src", "main.go"),
+      "package main\ntype Runner struct{}\nfunc Start() {}\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, "src", "lib.rs"),
+      "pub fn compute() {}\npub struct Config {}\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, "src", "Service.java"),
+      "public class Service {}\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, "src", ".gitignore"),
+      "generated.ts\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, "src", "generated.ts"),
+      "export function nestedIgnoredFn() {}\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, "ignored_dir", "skip.ts"),
+      "export function shouldNotAppear() {}\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, "src", "keys.secret.ts"),
+      "export const secret = 1;\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, "sub", "one.ts"),
+      "export function subOne() {}\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, "sub", "two.ts"),
+      "export function subTwo() {}\n",
+      "utf8"
+    );
+
+    const first = await generateRepoMap({ cwd: tmpRepo, stateRoot: tmpState });
+    assert.match(first.text, /src\/auth\.ts \| interface User, fn login, class AuthService/);
+    assert.match(first.text, /src\/worker\.py \| class Runner, def run_task/);
+    assert.match(first.text, /src\/main\.go \| struct Runner, fn Start/);
+    assert.match(first.text, /src\/lib\.rs \| fn compute, struct Config/);
+    assert.match(first.text, /src\/Service\.java \| class Service/);
+    assert.equal(first.text.includes("shouldNotAppear"), false);
+    assert.equal(first.text.includes("keys.secret.ts"), false);
+    assert.equal(first.text.includes("generated.ts"), false);
+    assert.equal(first.text.includes("nestedIgnoredFn"), false);
+    assert.equal(first.stats.cacheHits, 0);
+    assert.ok(first.stats.totalFiles >= 7);
+
+    // Incremental cache hit
+    const second = await generateRepoMap({ cwd: tmpRepo, stateRoot: tmpState });
+    assert.equal(second.stats.parsedCount, 0);
+    assert.equal(second.stats.cacheHits, first.stats.totalFiles);
+
+    // parserVersion mismatch forces full re-parse
+    const cacheDir = path.dirname(first.stats.cachePath);
+    const cacheJsonPath = path.join(cacheDir, "repo-map.json");
+    assert.equal(fs.existsSync(cacheJsonPath), true);
+    const cacheData = JSON.parse(fs.readFileSync(cacheJsonPath, "utf8"));
+    cacheData.parserVersion = PARSER_VERSION - 1;
+    fs.writeFileSync(cacheJsonPath, JSON.stringify(cacheData), "utf8");
+    const mismatched = await generateRepoMap({ cwd: tmpRepo, stateRoot: tmpState });
+    assert.equal(mismatched.stats.cacheHits, 0);
+    assert.equal(mismatched.stats.parsedCount, mismatched.stats.totalFiles);
+
+    // Subdir scan hits cache, then prunes only deleted files under subdir prefix
+    const subdirFirst = await generateRepoMap({
+      cwd: tmpRepo,
+      subdir: "sub",
+      stateRoot: tmpState,
+    });
+    assert.equal(subdirFirst.stats.totalFiles, 2);
+    assert.equal(subdirFirst.stats.parsedCount, 0);
+    assert.equal(subdirFirst.stats.cacheHits, 2);
+    assert.match(subdirFirst.text, /sub\/one\.ts/);
+    assert.match(subdirFirst.text, /sub\/two\.ts/);
+
+    fs.rmSync(path.join(tmpRepo, "sub", "two.ts"));
+    const subdirSecond = await generateRepoMap({
+      cwd: tmpRepo,
+      subdir: "sub",
+      stateRoot: tmpState,
+    });
+    assert.equal(subdirSecond.stats.totalFiles, 1);
+    assert.equal(subdirSecond.stats.parsedCount, 0);
+    assert.equal(subdirSecond.stats.cacheHits, 1);
+    assert.match(subdirSecond.text, /sub\/one\.ts/);
+    assert.equal(subdirSecond.text.includes("sub/two.ts"), false);
+    const prunedCache = JSON.parse(fs.readFileSync(cacheJsonPath, "utf8"));
+    assert.equal(Object.prototype.hasOwnProperty.call(prunedCache.files, "sub/two.ts"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(prunedCache.files, "sub/one.ts"), true);
+    assert.equal(Object.prototype.hasOwnProperty.call(prunedCache.files, "src/auth.ts"), true);
+
+    // Non-git directory falls back to filesystem walk honoring root .gitignore
+    fs.writeFileSync(path.join(tmpNonGit, ".gitignore"), "ignored.txt\n", "utf8");
+    fs.mkdirSync(path.join(tmpNonGit, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpNonGit, "src", "a.ts"),
+      "export function walkFallback() {}\n",
+      "utf8"
+    );
+    fs.writeFileSync(path.join(tmpNonGit, "ignored.txt"), "ignored\n", "utf8");
+    const fallback = await generateRepoMap({ cwd: tmpNonGit, stateRoot: tmpNonGitState });
+    assert.match(fallback.text, /src\/a\.ts \| fn walkFallback/);
+    assert.equal(fallback.text.includes("ignored.txt"), false);
+  } finally {
+    rmDir(tmpRepo);
+    rmDir(tmpState);
+    rmDir(tmpNonGit);
+    rmDir(tmpNonGitState);
+  }
+});
+
+// ===========================================================================
+// 6. Hook fail-closed behavior
+// ===========================================================================
+
+await test("Hook asks, remembers same-turn approval, and resets on new turn", () => {
+  const tmpArt = mkTmp("pig-hook-art-");
+  const tmpWork = mkTmp("pig-hook-work-");
+  try {
+    const basePayload = {
+      conversationId: "conv-1",
+      lastUserInput: "帮我改一下文件",
+      artifactDirectoryPath: tmpArt,
+      toolCall: {
+        name: "edit_file",
+        args: { Path: path.join(tmpWork, "src", "a.ts") },
+      },
+    };
+    assert.equal(runHook({ ...basePayload, hookEventName: "PreToolUse" }).decision, "ask");
+    runHook({ ...basePayload, hookEventName: "PostToolUse" });
+    assert.equal(
+      runHook({
+        ...basePayload,
+        hookEventName: "PreToolUse",
+        toolCall: {
+          name: "edit_file",
+          args: { Path: path.join(tmpWork, "src", "b.ts") },
+        },
+      }).decision,
+      "allow"
+    );
+    assert.equal(
+      runHook({
+        ...basePayload,
+        hookEventName: "PreToolUse",
+        lastUserInput: "再改别的",
+        toolCall: {
+          name: "edit_file",
+          args: { Path: path.join(tmpWork, "src", "c.ts") },
+        },
+      }).decision,
+      "ask"
+    );
+  } finally {
+    rmDir(tmpArt);
+    rmDir(tmpWork);
+  }
+});
+
+await test("Hook strict/allow modes, plugin self-protection, and empty path handling", () => {
+  const tmpArt = mkTmp("pig-hook-mode-art-");
+  const tmpWork = mkTmp("pig-hook-mode-work-");
+  try {
+    const outsidePayload = {
+      toolCall: {
+        name: "edit_file",
+        args: { Path: path.join(tmpWork, "src", "a.ts") },
+      },
+    };
+    assert.equal(evaluateWriteDecision(outsidePayload, { mode: "strict" }).decision, "deny");
+    assert.equal(evaluateWriteDecision(outsidePayload, { mode: "allow" }).decision, "allow");
+
+    const pluginCfgPath = path.join(PLUGIN_ROOT, "config.json");
+    const selfPayload = {
+      toolCall: { name: "write_file", args: { Path: pluginCfgPath } },
+    };
+    assert.equal(evaluateWriteDecision(selfPayload, { mode: "allow" }).decision, "deny");
+    assert.equal(
+      evaluateWriteDecision(selfPayload, { mode: "strict" }).decision,
+      "deny"
+    );
+    assert.equal(
+      runHook({ hookEventName: "PreToolUse", toolCall: selfPayload.toolCall }).decision,
+      "deny"
+    );
+
+    // Empty path args fail closed
+    assert.equal(isAllowedWriteTarget("", {}), false);
+    assert.equal(isAllowedWriteTarget("   ", {}), false);
+    assert.equal(
+      evaluateWriteDecision({ toolCall: { name: "edit_file", args: {} } }, { mode: "ask" })
+        .decision,
+      "ask"
+    );
+    assert.equal(
+      evaluateWriteDecision(
+        { toolCall: { name: "edit_file", args: { Path: "" } } },
+        { mode: "strict" }
+      ).decision,
+      "deny"
+    );
+
+    assert.equal(
+      isAllowedWriteTarget(path.join(tmpArt, "scratch", "x.md"), {
+        artifactDirectoryPath: tmpArt,
+      }),
+      true
+    );
+    assert.equal(
+      isAllowedWriteTarget(path.join(tmpWork, "docs", "plans", "001.md"), {
+        artifactDirectoryPath: tmpArt,
+      }),
+      true
+    );
+  } finally {
+    rmDir(tmpArt);
+    rmDir(tmpWork);
+  }
+});
+
+await test("Hook fails closed on corrupt config and corrupted stdin JSON", () => {
+  const tmp = mkTmp("pig-hook-corrupt-");
+  try {
+    const corruptConfig = path.join(tmp, "corrupt-config.json");
+    fs.writeFileSync(corruptConfig, "{ not valid json", "utf8");
+    assert.deepEqual(loadEditGuardConfig(corruptConfig), { mode: "ask", corrupt: true });
+
+    const missingConfig = path.join(tmp, "missing-config.json");
+    assert.deepEqual(loadEditGuardConfig(missingConfig), { mode: "ask" });
+
+    const res = spawnSync(process.execPath, [HOOK_SCRIPT], {
+      input: "{ definitely-not-json",
+      encoding: "utf8",
+    });
+    assert.equal(res.status, 0, `hook exited with ${res.status}: ${res.stderr}`);
+    const out = JSON.parse(res.stdout.trim());
+    assert.equal(out.decision, "ask");
+    assert.equal(typeof out.reason, "string");
+    assert.ok(out.reason.length > 0);
+
+    const emptyRes = spawnSync(process.execPath, [HOOK_SCRIPT], {
+      input: "",
+      encoding: "utf8",
+    });
+    assert.equal(emptyRes.status, 0);
+    assert.equal(JSON.parse(emptyRes.stdout.trim()).decision, "ask");
+  } finally {
+    rmDir(tmp);
+  }
+});
+
+await test("Hook extracts TargetPath/DestinationPath/file_path/Paths and Stop writes atomic cancel signal", () => {
+  const tmpState = mkTmp("pig-hook-stop-state-");
+  const tmpCwd = mkTmp("pig-hook-stop-cwd-");
+  try {
+    const extracted = extractTargetPaths({
+      toolCall: {
+        args: {
+          Path: "/p/one.ts",
+          TargetPath: "/p/target.ts",
+          DestinationPath: "/p/dest.ts",
+          file_path: "/p/file.ts",
+          Paths: ["/p/a.ts", { Path: "/p/b.ts" }],
+          files: ["/p/c.ts"],
+        },
+      },
+    });
+    const expected = [
+      "/p/one.ts",
+      "/p/target.ts",
+      "/p/dest.ts",
+      "/p/file.ts",
+      "/p/a.ts",
+      "/p/b.ts",
+      "/p/c.ts",
+    ];
+    assert.deepEqual(extracted.slice().sort(), expected.slice().sort());
+
+    runHook(
+      {
+        hookEventName: "Stop",
+        conversationId: "conv-stop",
+        cwd: tmpCwd,
+        terminationReason: "USER_CANCELED",
+      },
+      { PIG_STATE_DIR: tmpState }
+    );
+    const cancelDir = path.join(tmpState, "cancel");
+    const sigFile = path.join(cancelDir, "last-cancel.json");
+    assert.equal(fs.existsSync(sigFile), true);
+    const sig = JSON.parse(fs.readFileSync(sigFile, "utf8"));
+    assert.equal(sig.reason, "USER_CANCELED");
+    assert.equal(sig.conversationId, "conv-stop");
+    assert.equal(sig.cwd, hookCanonicalRealpath(tmpCwd));
+    assert.equal(typeof sig.canceledAtMs, "number");
+    const files = fs.readdirSync(cancelDir).sort();
+    assert.deepEqual(files, ["last-cancel.json"]);
+  } finally {
+    rmDir(tmpState);
+    rmDir(tmpCwd);
+  }
+});
+
+// ===========================================================================
+// 7. MCP server definitions, validation & app-only UI tools
+// ===========================================================================
+
+const silentLogger = { info() {}, warn() {}, error() {} };
+
+await test("MCP tool definitions expose 8 tools with app-only visibility and dashboard entrypoints", () => {
+  const defs = getToolDefinitions();
+  assert.equal(defs.length, 8);
+  const names = defs.map((d) => d.name).sort();
+  assert.deepEqual(names, [
+    "pig_dashboard",
+    "pig_list_providers",
+    "pig_repo_map",
+    "pig_run",
+    "pig_ui_get_state",
+    "pig_ui_save_config",
+    "pig_ui_set_credential",
+    "pig_ui_test_provider",
+  ]);
+
+  const uiDefs = defs.filter((d) => d.name.startsWith("pig_ui_"));
+  assert.equal(uiDefs.length, 4);
+  for (const def of uiDefs) {
+    assert.deepEqual(def._meta?.ui?.visibility, ["app"]);
+  }
+
+  const dashboard = defs.find((d) => d.name === "pig_dashboard");
+  assert.ok(dashboard);
+  assert.equal(dashboard._meta?.ui?.resourceUri, DASHBOARD_APP_URI);
+  const entrypoints = dashboard._meta?.["com.google.antigravity/ui"]?.entrypoints;
+  assert.ok(Array.isArray(entrypoints));
+  const aux = entrypoints.find((e) => e.type === "aux_pane");
+  assert.ok(aux, "expected aux_pane entrypoint");
+  assert.equal(aux.hideFloatingComposer, true);
+  assert.ok(entrypoints.some((e) => e.type === "global"));
+});
+
+await test("validateToolArgs rejects unknown args, string booleans, and invalid enums", () => {
+  const unknownArg = validateToolArgs("pig_dashboard", { unknownParam: true });
+  assert.ok(unknownArg?.isError);
+  assert.match(unknownArg.content[0].text, /not allowed/);
+
+  const stringBool = validateToolArgs("pig_run", { task: "x", read_only: "false" });
+  assert.ok(stringBool?.isError);
+  assert.match(stringBool.content[0].text, /must be a boolean/);
+
+  const badRange = validateToolArgs("pig_dashboard", { range: "2y" });
+  assert.ok(badRange?.isError);
+  assert.match(badRange.content[0].text, /must be one of/);
+
+  const badEffort = validateToolArgs("pig_run", { task: "x", reasoning_effort: "ultra" });
+  assert.ok(badEffort?.isError);
+  assert.match(badEffort.content[0].text, /must be one of/);
+
+  assert.equal(validateToolArgs("pig_dashboard", { tab: "config", range: "7d" }), null);
+  assert.equal(
+    validateToolArgs("pig_ui_set_credential", { provider: "openai", apiKey: "k" }),
+    null
+  );
+
+  const unknownTool = validateToolArgs("nope_tool", {});
+  assert.ok(unknownTool?.isError);
+});
+
+await test("executeToolCall: pig_dashboard, pig_ui_get_state, pig_ui_save_config, credentials & test_provider", async () => {
+  const tmp = mkTmp("pig-server-test-");
+  const stateRoot = mkTmp("pig-server-state-");
+  try {
+    const cfgPath = path.join(tmp, "config.json");
+    const missingCfgPath = path.join(tmp, "missing.json");
+    const baseCfg = loadPluginConfig(missingCfgPath);
+
+    const fakeStatusModels = {
+      getProviders: () => [{ id: "p1" }, { id: "p2" }],
+      getProvider: () => null,
+    };
+
+    // pig_dashboard: lightweight structuredContent without full providers catalog
+    const dashboard = await executeToolCall(
+      "pig_dashboard",
+      { tab: "config", range: "7d" },
+      {
+        stateRoot,
+        configPath: missingCfgPath,
+        logger: silentLogger,
+        deps: {
+          loadPluginConfig: () => baseCfg,
+          getPiModels: async () => fakeStatusModels,
+        },
+      }
+    );
+    assert.match(dashboard.content[0].text, /PiG-ravity dashboard ready\./);
+    assert.match(dashboard.content[0].text, /active provider=none/);
+    const dashSc = dashboard.structuredContent;
+    assert.equal(dashSc.initialTab, "config");
+    assert.equal(dashSc.stats.range, "7d");
+    assert.equal(Object.prototype.hasOwnProperty.call(dashSc, "providers"), false);
+    assert.equal(dashSc.activeProviderStatus.totalProviders, 2);
+    assert.equal(dashSc.config.defaultProvider, "");
+
+    // pig_ui_get_state with and without catalog
+    const stateWithCatalog = await executeToolCall(
+      "pig_ui_get_state",
+      { range: "7d" },
+      {
+        stateRoot,
+        configPath: missingCfgPath,
+        logger: silentLogger,
+        deps: {
+          loadPluginConfig: () => baseCfg,
+          getFullProviderCatalog: async () => [{ id: "mock-a" }, { id: "mock-b" }],
+        },
+      }
+    );
+    assert.equal(stateWithCatalog.structuredContent.stats.range, "7d");
+    assert.equal(stateWithCatalog.structuredContent.providers.length, 2);
+    assert.match(stateWithCatalog.content[0].text, /providers=2/);
+
+    const stateWithoutCatalog = await executeToolCall(
+      "pig_ui_get_state",
+      { range: "all", includeCatalog: false },
+      {
+        stateRoot,
+        configPath: missingCfgPath,
+        logger: silentLogger,
+        deps: {
+          loadPluginConfig: () => baseCfg,
+          getFullProviderCatalog: async () => {
+            throw new Error("should not be called");
+          },
+        },
+      }
+    );
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(stateWithoutCatalog.structuredContent, "providers"),
+      false
+    );
+    assert.equal(stateWithoutCatalog.structuredContent.stats.range, "all");
+
+    // pig_ui_save_config persists normalized values
+    const saved = await executeToolCall(
+      "pig_ui_save_config",
+      {
+        defaultProvider: "openai",
+        defaultModel: "gpt-4o",
+        reasoningEffort: "high",
+        allowUnrestricted: true,
+        maxStepsByEffort: { low: 5 },
+        timeoutSecByEffort: { low: 30 },
+        antigravityCodeEdit: { mode: "strict" },
+      },
+      {
+        stateRoot,
+        configPath: cfgPath,
+        logger: silentLogger,
+        deps: {
+          getFullProviderCatalog: async () => [{ id: "openai" }],
+        },
+      }
+    );
+    assert.equal(saved.isError, undefined);
+    assert.equal(saved.structuredContent.saved, true);
+    assert.equal(saved.structuredContent.config.defaultProvider, "openai");
+    assert.equal(saved.structuredContent.config.defaultModel, "gpt-4o");
+    assert.equal(saved.structuredContent.config.reasoningEffort, "high");
+    assert.equal(saved.structuredContent.config.allowUnrestricted, true);
+    assert.equal(saved.structuredContent.config.maxStepsByEffort.low, 5);
+    assert.equal(saved.structuredContent.config.maxStepsByEffort.high, 20);
+    assert.equal(saved.structuredContent.config.timeoutSecByEffort.low, 30);
+    assert.equal(saved.structuredContent.config.antigravityCodeEdit.mode, "strict");
+    const persisted = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    assert.equal(persisted.defaultProvider, "openai");
+    assert.equal(persisted.antigravityCodeEdit.mode, "strict");
+
+    const invalidSave = await executeToolCall(
+      "pig_ui_save_config",
+      { antigravityCodeEdit: { mode: "yolo" } },
+      {
+        stateRoot,
+        configPath: cfgPath,
+        logger: silentLogger,
+        deps: { getFullProviderCatalog: async () => [] },
+      }
+    );
+    assert.equal(invalidSave.isError, true);
+    assert.match(invalidSave.content[0].text, /antigravityCodeEdit\.mode must be one of/);
+
+    // pig_ui_set_credential stores masked-only output and deletes on empty key
+    const rawKey = "sk-test-secret-1234567890";
+    const credDeps = {
+      loadPluginConfig: () => baseCfg,
+      getFullProviderCatalog: async (_cfg, opts) => {
+        const stored = getStoredApiKey("openai", opts.stateRoot);
+        return [
+          {
+            id: "openai",
+            available: Boolean(stored),
+            authSource: stored ? "stored" : "none",
+            maskedHint: stored ? maskSecret(stored) : "",
+          },
+        ];
+      },
+    };
+    const setCred = await executeToolCall(
+      "pig_ui_set_credential",
+      { provider: "openai", apiKey: rawKey },
+      { stateRoot, configPath: missingCfgPath, logger: silentLogger, deps: credDeps }
+    );
+    assert.equal(setCred.structuredContent.status.configured, true);
+    assert.equal(setCred.structuredContent.status.source, "stored");
+    assert.equal(setCred.structuredContent.status.maskedHint, maskSecret(rawKey));
+    assert.equal(JSON.stringify(setCred).includes(rawKey), false);
+    assert.equal(getStoredApiKey("openai", stateRoot), rawKey);
+
+    const delCred = await executeToolCall(
+      "pig_ui_set_credential",
+      { provider: "openai", apiKey: "" },
+      { stateRoot, configPath: missingCfgPath, logger: silentLogger, deps: credDeps }
+    );
+    assert.equal(delCred.structuredContent.status.configured, false);
+    assert.equal(delCred.structuredContent.status.maskedHint, "");
+    assert.match(delCred.content[0].text, /removed/);
+    assert.equal(getStoredApiKey("openai", stateRoot), null);
+
+    // pig_ui_test_provider returns ok:false when no key is configured
+    const fakeModel = {
+      id: "fake-model",
+      name: "Fake Model",
+      provider: "openai",
+      api: "openai-completions",
+    };
+    let completeCalledWith = null;
+    const fakeModels = {
+      completeSimple: async (_model, _messages, options) => {
+        completeCalledWith = options;
+        throw new Error("NO_API_KEY: missing provider key");
+      },
+    };
+    const testRes = await executeToolCall(
+      "pig_ui_test_provider",
+      { provider: "openai", model: "fake-model" },
+      {
+        stateRoot,
+        configPath: missingCfgPath,
+        logger: silentLogger,
+        deps: {
+          loadPluginConfig: () => baseCfg,
+          resolvePiModel: async () => ({
+            models: fakeModels,
+            model: fakeModel,
+            supportedThinkingLevels: [],
+          }),
+          getBuiltinProviderEnvMap: async () => new Map(),
+          resolveProviderApiKey: () => ({
+            key: null,
+            source: "none",
+            maskedHint: "",
+            envCandidates: ["OPENAI_API_KEY"],
+          }),
+        },
+      }
+    );
+    assert.equal(testRes.structuredContent.ok, false);
+    assert.equal(testRes.structuredContent.provider, "openai");
+    assert.equal(testRes.structuredContent.model, "fake-model");
+    assert.equal(typeof testRes.structuredContent.latencyMs, "number");
+    assert.match(testRes.structuredContent.error, /NO_API_KEY/);
+    assert.equal(completeCalledWith?.apiKey, undefined);
+  } finally {
+    rmDir(tmp);
+    rmDir(stateRoot);
+  }
+});
+
+// ===========================================================================
+// 8. Logger & shared config merge script
+// ===========================================================================
+
+await test("Logger redacts secrets, rotates under size cap, and prunes old files", () => {
+  const tmpState = mkTmp("pig-log-test-");
   try {
     assert.equal(redactSecrets("Bearer oc_sk_1234567890abcdef").includes("oc_sk_"), false);
     assert.equal(redactSecrets("Bearer some_secret_token_value_123").includes("some_secret"), false);
+    assert.equal(redactSecrets("sk-abcdefghijkl1234").includes("abcdefghijkl"), false);
+
     const logger = createLogger(tmpState, 512);
     for (let i = 0; i < 30; i++) {
       logger.info("evt", { idx: i, note: "x".repeat(40), key: "oc_sk_secretkey123456" });
@@ -248,79 +1995,83 @@ await test("Logger rotates under size cap, redacts secrets, and prunes old files
     assert.equal(removed, 3);
     assert.equal(fs.readdirSync(pruneDir).length, 2);
   } finally {
-    fs.rmSync(tmpState, { recursive: true, force: true });
+    rmDir(tmpState);
   }
 });
 
-// 4. Repo map (lightweight AOCI-CODE alternative)
-await test("Repo map extracts multi-language symbols, respects .gitignore, and uses incremental mtime cache", () => {
-  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "pig-map-test-"));
-  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), "pig-map-state-"));
+await test("mergeConfigFiles preserves user values, fills new defaults, and falls back on corruption", () => {
+  const tmp = mkTmp("pig-merge-test-");
   try {
-    fs.writeFileSync(path.join(tmpRepo, ".gitignore"), "ignored_dir/\n*.secret.ts\n");
-    fs.mkdirSync(path.join(tmpRepo, "src"));
-    fs.mkdirSync(path.join(tmpRepo, "ignored_dir"));
+    const defaultsPath = path.join(tmp, "defaults.json");
+    const targetPath = path.join(tmp, "user-config.json");
+    const defaults = {
+      defaultProvider: "",
+      defaultModel: "",
+      reasoningEffort: "low",
+      allowUnrestricted: false,
+      antigravityCodeEdit: { mode: "ask" },
+      maxStepsByEffort: { low: 12, high: 20, max: 30 },
+      newField: { enabled: true, level: 2 },
+    };
+    fs.writeFileSync(defaultsPath, `${JSON.stringify(defaults, null, 2)}\n`, "utf8");
     fs.writeFileSync(
-      path.join(tmpRepo, "src", "auth.ts"),
-      "export interface User { id: string }\nexport async function login(u: User) {}\nexport class AuthService {}\n"
+      targetPath,
+      `${JSON.stringify(
+        {
+          defaultProvider: "openai",
+          reasoningEffort: "high",
+          maxStepsByEffort: { low: 7 },
+          userCustom: "keep-me",
+          newField: { level: 9 },
+        },
+        null,
+        2
+      )}\n`,
+      "utf8"
     );
-    fs.writeFileSync(path.join(tmpRepo, "src", "worker.py"), "class Runner:\n  pass\ndef run_task():\n  pass\n");
-    fs.writeFileSync(path.join(tmpRepo, "ignored_dir", "skip.ts"), "export function shouldNotAppear() {}\n");
-    fs.writeFileSync(path.join(tmpRepo, "src", "keys.secret.ts"), "export const secret = 1;\n");
 
-    const first = generateRepoMap({ cwd: tmpRepo, stateRoot: tmpState });
-    assert.match(first.text, /src\/auth\.ts \| interface User, fn login, class AuthService/);
-    assert.match(first.text, /src\/worker\.py \| class Runner, def run_task/);
-    assert.equal(first.text.includes("shouldNotAppear"), false);
-    assert.equal(first.text.includes("keys.secret.ts"), false);
-    assert.equal(first.stats.cacheHits, 0);
+    const merged = mergeConfigFiles(defaultsPath, targetPath);
+    assert.equal(merged.defaultProvider, "openai");
+    assert.equal(merged.reasoningEffort, "high");
+    assert.equal(merged.defaultModel, "");
+    assert.equal(merged.allowUnrestricted, false);
+    assert.deepEqual(merged.maxStepsByEffort, { low: 7, high: 20, max: 30 });
+    assert.deepEqual(merged.newField, { enabled: true, level: 9 });
+    assert.equal(merged.userCustom, "keep-me");
+    assert.equal(merged.antigravityCodeEdit.mode, "ask");
+    const onDisk = JSON.parse(fs.readFileSync(targetPath, "utf8"));
+    assert.deepEqual(onDisk, merged);
 
-    // Second call should hit incremental cache
-    const second = generateRepoMap({ cwd: tmpRepo, stateRoot: tmpState });
-    assert.equal(second.stats.parsedCount, 0);
-    assert.ok(second.stats.cacheHits >= 2);
+    // Missing target receives defaults
+    const missingTarget = path.join(tmp, "new-config.json");
+    const created = mergeConfigFiles(defaultsPath, missingTarget);
+    assert.deepEqual(created, defaults);
+    assert.deepEqual(JSON.parse(fs.readFileSync(missingTarget, "utf8")), defaults);
+
+    // Corrupt target safely falls back to defaults
+    const corruptTarget = path.join(tmp, "corrupt-config.json");
+    fs.writeFileSync(corruptTarget, "{ not valid json", "utf8");
+    const origError = console.error;
+    let warned = false;
+    console.error = () => {
+      warned = true;
+    };
+    let recovered;
+    try {
+      recovered = mergeConfigFiles(defaultsPath, corruptTarget);
+    } finally {
+      console.error = origError;
+    }
+    assert.equal(warned, true);
+    assert.deepEqual(recovered, defaults);
+    assert.deepEqual(JSON.parse(fs.readFileSync(corruptTarget, "utf8")), defaults);
+
+    // No leftover temp files
+    const leftovers = fs.readdirSync(tmp).filter((f) => f.includes(".tmp-"));
+    assert.deepEqual(leftovers, []);
   } finally {
-    fs.rmSync(tmpRepo, { recursive: true, force: true });
-    fs.rmSync(tmpState, { recursive: true, force: true });
+    rmDir(tmp);
   }
-});
-
-// 5. Usage ledger & CSV parser
-await test("Usage ledger aggregates 5h/7d/30d and CSV parser handles cache_write_5m/1h", () => {
-  const tmpState = fs.mkdtempSync(path.join(os.tmpdir(), "pig-ledger-test-"));
-  const now = Date.now();
-  try {
-    appendUsageLedger(tmpState, { ts: now - 1000 * 60 * 10, inputTokens: 100, outputTokens: 20 });
-    appendUsageLedger(tmpState, { ts: now - 1000 * 60 * 60 * 24 * 3, inputTokens: 300, outputTokens: 40 });
-    const agg = aggregateGlobalUsageLedger(tmpState, now);
-    assert.equal(agg.h5.runs, 1);
-    assert.equal(agg.d7.runs, 2);
-    assert.equal(agg.d30.inputTokens, 400);
-
-    const parsed = parseOpenCodeUsageCsv(
-      "day,provider,model,requests,input_tokens,output_tokens,cache_read_tokens,cache_write_5m_tokens,cache_write_1h_tokens,cost_usd\n2026-12-26,opencode-go,deepseek-v4.1-flash,2,500,100,50,20,10,0.002\n"
-    );
-    assert.equal(parsed.totals.totalTokens, 680);
-    assert.equal(parsed.zeroParsedWarning, false);
-  } finally {
-    fs.rmSync(tmpState, { recursive: true, force: true });
-  }
-});
-
-// 6. Config defaults & adaptive effort helpers
-await test("Config defaults to opencode-go / deepseek-v4.1-flash / low with adaptive steps & timeouts", () => {
-  const cfg = loadPluginConfig();
-  assert.equal(cfg.defaultProvider, "opencode-go");
-  assert.equal(cfg.defaultModel, "deepseek-v4.1-flash");
-  assert.equal(cfg.reasoningEffort, "low");
-  assert.equal(normalizeReasoningEffort("medium"), "high");
-  assert.equal(normalizeReasoningEffort("ultra"), "max");
-  assert.equal(getDefaultMaxStepsForEffort("low", cfg), 12);
-  assert.equal(getDefaultMaxStepsForEffort("high", cfg), 20);
-  assert.equal(getDefaultMaxStepsForEffort("max", cfg), 30);
-  assert.equal(getDefaultTimeoutForEffort("low", cfg), 300);
-  assert.equal(getDefaultTimeoutForEffort("high", cfg), 600);
-  assert.equal(getDefaultTimeoutForEffort("max", cfg), 900);
 });
 
 console.log(`\nAll ${passed} PiG-ravity test suites finished (exitCode=${process.exitCode ?? 0}).`);

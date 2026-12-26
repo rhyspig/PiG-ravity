@@ -1,6 +1,14 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+export const PARSER_VERSION = 2;
+const IS_CASE_INSENSITIVE = process.platform === "win32" || process.platform === "darwin";
+const LOCK_FILES = new Set(["package-lock.json", "pnpm-lock.yaml", "yarn.lock"]);
 
 const DEFAULT_IGNORED_DIRS = new Set([
   ".git",
@@ -63,11 +71,10 @@ function globToRegex(pattern) {
   return new RegExp(`${prefix}${escaped}${suffix}`, "i");
 }
 
-function loadGitIgnoreRules(rootDir) {
+async function loadGitIgnoreRules(rootDir) {
   const ignorePath = path.join(rootDir, ".gitignore");
-  if (!fs.existsSync(ignorePath)) return [];
   try {
-    const lines = fs.readFileSync(ignorePath, "utf8").split(/\r?\n/);
+    const lines = (await fs.promises.readFile(ignorePath, "utf8")).split(/\r?\n/);
     const rules = [];
     for (const raw of lines) {
       const line = raw.trim();
@@ -159,60 +166,57 @@ export function extractSymbolsFromSource(relPath, content) {
 }
 
 function repoHashFor(rootDir) {
-  const norm = path.resolve(rootDir).replaceAll("\\", "/").toLowerCase();
+  let norm = path.resolve(rootDir).replaceAll("\\", "/");
+  if (IS_CASE_INSENSITIVE) norm = norm.toLowerCase();
   const hash = crypto.createHash("sha1").update(norm).digest("hex").slice(0, 12);
   const slug = path.basename(rootDir).replace(/[^a-zA-Z0-9._-]/g, "_") || "repo";
   return `${slug}-${hash}`;
 }
 
-export function generateRepoMap({
-  cwd,
-  subdir = "",
-  maxLines = 250,
-  refresh = false,
-  stateRoot,
-}) {
-  const startedAt = Date.now();
-  const rootDir = path.resolve(cwd);
-  if (!fs.existsSync(rootDir)) {
-    throw new Error(`cwd does not exist: ${rootDir}`);
+function isFilteredOut(rel, basename) {
+  const parts = rel.split("/");
+  for (const seg of parts) {
+    if (DEFAULT_IGNORED_DIRS.has(seg)) return true;
   }
+  const ext = path.extname(basename).toLowerCase();
+  if (SKIPPED_EXTS.has(ext)) return true;
+  if (LOCK_FILES.has(basename)) return true;
+  return false;
+}
 
-  const scanRoot = subdir && subdir.trim() ? path.resolve(rootDir, subdir.trim()) : rootDir;
-  const relScan = path.relative(rootDir, scanRoot);
-  if (relScan.startsWith("..") || path.isAbsolute(relScan)) {
-    throw new Error(`subdir resolves outside cwd: ${subdir}`);
+async function listFilesWithGit(rootDir, relSubdir) {
+  const args = ["ls-files", "-z", "--cached", "--others", "--exclude-standard"];
+  if (relSubdir) args.push("--", relSubdir);
+  const { stdout } = await execFileAsync("git", args, {
+    cwd: rootDir,
+    maxBuffer: 32 * 1024 * 1024,
+    timeout: 10000,
+    windowsHide: true,
+  });
+  const out = [];
+  for (const item of String(stdout).split("\0")) {
+    if (!item) continue;
+    const rel = item.replaceAll("\\", "/");
+    if (rel.startsWith("../") || path.isAbsolute(rel)) continue;
+    const basename = path.posix.basename(rel);
+    if (isFilteredOut(rel, basename)) continue;
+    out.push({ full: path.join(rootDir, rel), rel });
   }
-  if (!fs.existsSync(scanRoot)) {
-    throw new Error(`subdir does not exist: ${scanRoot}`);
-  }
+  return out;
+}
 
-  const cacheDir = path.join(stateRoot, "repos", repoHashFor(rootDir));
-  const cacheJsonPath = path.join(cacheDir, "repo-map.json");
-  const cacheTxtPath = path.join(cacheDir, "repo-map.txt");
-
-  let prevCache = {};
-  if (!refresh && fs.existsSync(cacheJsonPath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(cacheJsonPath, "utf8"));
-      if (parsed && typeof parsed.files === "object") prevCache = parsed.files;
-    } catch {
-      prevCache = {};
-    }
-  }
-
-  const gitIgnoreRules = loadGitIgnoreRules(rootDir);
+async function walkFilesAsync(rootDir, scanRoot, gitIgnoreRules) {
   const files = [];
   let truncatedWalk = false;
 
-  function walk(dir) {
+  async function walk(dir) {
     if (files.length >= MAX_FILES_WALK) {
       truncatedWalk = true;
       return;
     }
     let entries = [];
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
     } catch {
       return;
     }
@@ -229,19 +233,92 @@ export function generateRepoMap({
       if (entry.isDirectory()) {
         if (DEFAULT_IGNORED_DIRS.has(entry.name)) continue;
         if (isIgnoredByGitIgnore(rel + "/", gitIgnoreRules)) continue;
-        walk(full);
+        await walk(full);
       } else if (entry.isFile()) {
-        const ext = path.extname(entry.name).toLowerCase();
-        if (SKIPPED_EXTS.has(ext) || entry.name === "package-lock.json" || entry.name === "pnpm-lock.yaml" || entry.name === "yarn.lock") {
-          continue;
-        }
+        if (isFilteredOut(rel, entry.name)) continue;
         if (isIgnoredByGitIgnore(rel, gitIgnoreRules)) continue;
         files.push({ full, rel });
       }
     }
   }
 
-  walk(scanRoot);
+  await walk(scanRoot);
+  return { files, truncatedWalk };
+}
+
+async function writeFileAtomic(filePath, content) {
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  try {
+    await fs.promises.writeFile(tmpPath, content, "utf8");
+    await fs.promises.rename(tmpPath, filePath);
+  } catch (err) {
+    try {
+      await fs.promises.rm(tmpPath, { force: true });
+    } catch {
+      // ignore tmp cleanup failure
+    }
+    throw err;
+  }
+}
+
+export async function generateRepoMap({
+  cwd,
+  subdir = "",
+  maxLines = 250,
+  refresh = false,
+  stateRoot,
+}) {
+  const startedAt = Date.now();
+  const rootDir = path.resolve(cwd);
+  try {
+    await fs.promises.access(rootDir);
+  } catch {
+    throw new Error(`cwd does not exist: ${rootDir}`);
+  }
+
+  const hasSubdir = Boolean(subdir && subdir.trim());
+  const scanRoot = hasSubdir ? path.resolve(rootDir, subdir.trim()) : rootDir;
+  const relScan = path.relative(rootDir, scanRoot);
+  if (relScan.startsWith("..") || path.isAbsolute(relScan)) {
+    throw new Error(`subdir resolves outside cwd: ${subdir}`);
+  }
+  try {
+    await fs.promises.access(scanRoot);
+  } catch {
+    throw new Error(`subdir does not exist: ${scanRoot}`);
+  }
+
+  const subdirPrefix = hasSubdir ? relScan.replaceAll("\\", "/") + "/" : "";
+  const cacheDir = path.join(stateRoot, "repos", repoHashFor(rootDir));
+  const cacheJsonPath = path.join(cacheDir, "repo-map.json");
+  const cacheTxtPath = path.join(cacheDir, "repo-map.txt");
+
+  let prevCache = {};
+  if (!refresh) {
+    try {
+      const parsed = JSON.parse(await fs.promises.readFile(cacheJsonPath, "utf8"));
+      if (parsed && parsed.parserVersion === PARSER_VERSION && typeof parsed.files === "object") {
+        prevCache = parsed.files;
+      }
+    } catch {
+      prevCache = {};
+    }
+  }
+
+  let files = [];
+  let truncatedWalk = false;
+  try {
+    files = await listFilesWithGit(rootDir, hasSubdir ? subdirPrefix.replace(/\/$/, "") : "");
+    if (files.length > MAX_FILES_WALK) {
+      files = files.slice(0, MAX_FILES_WALK);
+      truncatedWalk = true;
+    }
+  } catch {
+    const gitIgnoreRules = await loadGitIgnoreRules(rootDir);
+    const walked = await walkFilesAsync(rootDir, scanRoot, gitIgnoreRules);
+    files = walked.files;
+    truncatedWalk = walked.truncatedWalk;
+  }
 
   const nextCache = { ...prevCache };
   let cacheHits = 0;
@@ -251,7 +328,7 @@ export function generateRepoMap({
   for (const { full, rel } of files) {
     let st;
     try {
-      st = fs.statSync(full);
+      st = await fs.promises.stat(full);
     } catch {
       continue;
     }
@@ -264,7 +341,7 @@ export function generateRepoMap({
     } else {
       if (st.size <= MAX_FILE_BYTES && CODE_EXTS.has(path.extname(rel).toLowerCase())) {
         try {
-          const content = fs.readFileSync(full, "utf8");
+          const content = await fs.promises.readFile(full, "utf8");
           symbols = extractSymbolsFromSource(rel, content);
         } catch {
           symbols = [];
@@ -277,11 +354,15 @@ export function generateRepoMap({
     outputLines.push(symbols.length > 0 ? `${rel} | ${symbols.join(", ")}` : rel);
   }
 
-  // Only prune deleted keys when doing a full-root scan
-  if (!subdir || !subdir.trim()) {
-    const liveSet = new Set(files.map((f) => f.rel));
+  // Prune deleted keys: full scan prunes all; subdir scan prunes only its own prefix
+  const liveSet = new Set(files.map((f) => f.rel));
+  if (!hasSubdir) {
     for (const key of Object.keys(nextCache)) {
       if (!liveSet.has(key)) delete nextCache[key];
+    }
+  } else {
+    for (const key of Object.keys(nextCache)) {
+      if (key.startsWith(subdirPrefix) && !liveSet.has(key)) delete nextCache[key];
     }
   }
 
@@ -298,14 +379,13 @@ export function generateRepoMap({
   const mapText = header + clipped.join("\n") + "\n";
 
   try {
-    fs.mkdirSync(cacheDir, { recursive: true });
-    fs.writeFileSync(
+    await fs.promises.mkdir(cacheDir, { recursive: true });
+    await writeFileAtomic(
       cacheJsonPath,
-      JSON.stringify({ updatedAt: new Date().toISOString(), files: nextCache }),
-      "utf8"
+      JSON.stringify({ parserVersion: PARSER_VERSION, updatedAt: new Date().toISOString(), files: nextCache })
     );
-    if (!subdir || !subdir.trim()) {
-      fs.writeFileSync(cacheTxtPath, mapText, "utf8");
+    if (!hasSubdir) {
+      await writeFileAtomic(cacheTxtPath, mapText);
     }
   } catch {
     // best-effort cache save

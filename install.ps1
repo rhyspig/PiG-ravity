@@ -1,22 +1,199 @@
 ﻿param(
   [string]$DefaultCwd = "",
-  [switch]$SkipNpmInstall
+  [switch]$SkipNpmInstall,
+  [switch]$DryRun,
+  [switch]$Uninstall,
+  [switch]$CleanLegacy
 )
 
 $ErrorActionPreference = "Stop"
 
 $BundleRoot = $PSScriptRoot
-$HomeDir = [Environment]::GetFolderPath("UserProfile")
+
+function Fail {
+  param([string]$Message)
+  Write-Error $Message
+  exit 1
+}
+
+# --- Validate Node.js >= 18 ------------------------------------------------
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+  Fail "Node.js (>= 18) is required. Please install Node.js and re-run install.ps1."
+}
+$NodeMajorRaw = (& node -p "process.versions.node.split('.')[0]" 2>$null | Out-String).Trim()
+$NodeMajor = 0
+if (-not [int]::TryParse($NodeMajorRaw, [ref]$NodeMajor) -or $NodeMajor -lt 18) {
+  Fail "Node.js >= 18 is required (found major version: $NodeMajorRaw)."
+}
+
+# --- Resolve home directory through Node for 100% parity with hooks --------
+$HomeDir = (& node -e "console.log(require('node:os').homedir())" 2>$null | Out-String).Trim()
+if ([string]::IsNullOrWhiteSpace($HomeDir)) {
+  Fail "Failed to resolve home directory via Node.js."
+}
+
 $PluginTarget = Join-Path $HomeDir ".gemini\config\plugins\pig-ravity"
 $LegacyDshPlugin = Join-Path $HomeDir ".gemini\config\plugins\dsh-exec"
 $LegacySkillTarget = Join-Path $HomeDir ".gemini\config\skills\dsh-workflow"
 
-$NodeCmd = Get-Command node -ErrorAction SilentlyContinue
-$NpmCmd = Get-Command npm -ErrorAction SilentlyContinue
-if (-not $NodeCmd -or -not $NpmCmd) {
-  throw "Node.js (>= 18) and npm are required. Please install Node.js and re-run install.ps1."
+# --- Uninstall mode ---------------------------------------------------------
+if ($Uninstall) {
+  if (-not (Test-Path $PluginTarget)) {
+    Write-Host "==> No installed PiG-ravity plugin found at: $PluginTarget"
+    exit 0
+  }
+  if ($DryRun) {
+    Write-Host "[dry-run] Would remove installed plugin directory: $PluginTarget"
+    Write-Host "[dry-run] Dry run complete - no files were modified."
+    exit 0
+  }
+  Write-Host "==> Uninstalling PiG-ravity plugin from: $PluginTarget"
+  Remove-Item -Recurse -Force $PluginTarget
+  Write-Host "PiG-ravity uninstall complete."
+  exit 0
 }
 
+function Deploy-File {
+  param([string]$Source, [string]$Destination)
+  if (-not (Test-Path $Source)) {
+    Fail "Missing source file: $Source"
+  }
+  if ($DryRun) {
+    Write-Host "[dry-run] Copy $Source -> $Destination"
+  } else {
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Destination) | Out-Null
+    Copy-Item -Force $Source $Destination
+  }
+}
+
+# --- Legacy dsh-exec / dsh-workflow handling -------------------------------
+foreach ($legacyPath in @($LegacyDshPlugin, $LegacySkillTarget)) {
+  if (Test-Path $legacyPath) {
+    if ($CleanLegacy) {
+      if ($DryRun) {
+        Write-Host "[dry-run] Would remove legacy path: $legacyPath"
+      } else {
+        Write-Host "==> Removing legacy path: $legacyPath"
+        try {
+          Remove-Item -Recurse -Force $legacyPath -ErrorAction Stop
+        } catch {
+          Write-Warning "    Could not fully remove $legacyPath : $($_.Exception.Message)"
+        }
+      }
+    } else {
+      Write-Host "==> Legacy path detected: $legacyPath"
+      Write-Host "    Left untouched (pass -CleanLegacy to remove it)."
+    }
+  }
+}
+
+# --- Deploy files -----------------------------------------------------------
+Write-Host "==> Deploying auto-enabled PiG-ravity plugin to: $PluginTarget"
+if (-not $DryRun) {
+  foreach ($dir in @(
+      $PluginTarget,
+      (Join-Path $PluginTarget "assets"),
+      (Join-Path $PluginTarget "server"),
+      (Join-Path $PluginTarget "rules"),
+      (Join-Path $PluginTarget "hooks")
+    )) {
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+  }
+} else {
+  Write-Host "[dry-run] Ensure plugin directories exist under: $PluginTarget"
+}
+
+$PluginSrc = Join-Path $BundleRoot "plugins\pig-ravity"
+
+Deploy-File (Join-Path $PluginSrc "assets\logo.png") (Join-Path $PluginTarget "assets\logo.png")
+Deploy-File (Join-Path $PluginSrc "plugin.json") (Join-Path $PluginTarget "plugin.json")
+Deploy-File (Join-Path $PluginSrc "README.md") (Join-Path $PluginTarget "README.md")
+Deploy-File (Join-Path $PluginSrc "hooks.json") (Join-Path $PluginTarget "hooks.json")
+Deploy-File (Join-Path $PluginSrc "hooks\block-code-writes.mjs") (Join-Path $PluginTarget "hooks\block-code-writes.mjs")
+Deploy-File (Join-Path $PluginSrc "rules\AGENTS.md") (Join-Path $PluginTarget "rules\AGENTS.md")
+
+foreach ($srvFile in @(
+    "package.json",
+    "package-lock.json",
+    "logger.mjs",
+    "credentials.mjs",
+    "config.mjs",
+    "scope-guard.mjs",
+    "repo-map.mjs",
+    "worker.mjs",
+    "stats.mjs",
+    "server.mjs",
+    "dashboard-app.html"
+  )) {
+  Deploy-File (Join-Path $PluginSrc "server\$srvFile") (Join-Path $PluginTarget "server\$srvFile")
+}
+
+# --- Clean up obsolete server files left by older versions -----------------
+foreach ($oldSrv in @("usage.mjs", "usage-app.html")) {
+  $oldPath = Join-Path $PluginTarget "server\$oldSrv"
+  if (Test-Path $oldPath) {
+    if ($DryRun) {
+      Write-Host "[dry-run] Would remove obsolete server file: $oldPath"
+    } else {
+      Remove-Item -Force $oldPath
+      Write-Host "    Removed obsolete server file: $oldPath"
+    }
+  }
+}
+
+# --- Deep-merge config.json via shared script ------------------------------
+$ConfigSrc = Join-Path $PluginSrc "config.json"
+$ConfigTarget = Join-Path $PluginTarget "config.json"
+$MergeScript = Join-Path $BundleRoot "scripts\merge-config.mjs"
+if ($DryRun) {
+  if (Test-Path $ConfigTarget) {
+    Write-Host "[dry-run] Would deep-merge $ConfigSrc -> $ConfigTarget"
+  } else {
+    Write-Host "[dry-run] Would initialize $ConfigTarget from $ConfigSrc"
+  }
+} else {
+  & node $MergeScript $ConfigSrc $ConfigTarget
+  if ($LASTEXITCODE -ne 0) {
+    Fail "Failed to merge config.json (exit $LASTEXITCODE)"
+  }
+  Write-Host "    Merged config.json with any new default fields (user values preserved)"
+}
+
+# --- Build machine-specific foreground mcp_config.json (UTF-8 without BOM)
+$ServerEntry = ((Join-Path $PluginTarget "server\server.mjs") -replace '\\', '/')
+$McpConfigPath = Join-Path $PluginTarget "mcp_config.json"
+if ($DryRun) {
+  Write-Host "[dry-run] Would write mcp_config.json -> $ServerEntry"
+} else {
+  $ServerConfig = [ordered]@{
+    command        = "node"
+    args           = @($ServerEntry)
+    enabledTools   = @(
+      "pig_list_providers",
+      "pig_repo_map",
+      "pig_run",
+      "pig_dashboard",
+      "pig_ui_get_state",
+      "pig_ui_save_config",
+      "pig_ui_set_credential",
+      "pig_ui_test_provider"
+    )
+    timeoutSeconds = 3600
+  }
+  if (-not [string]::IsNullOrWhiteSpace($DefaultCwd)) {
+    $ServerConfig["cwd"] = ($DefaultCwd -replace '\\', '/')
+  }
+  $McpConfig = [ordered]@{
+    mcpServers = [ordered]@{
+      "pig-ravity" = $ServerConfig
+    }
+  }
+  $McpConfigJson = ($McpConfig | ConvertTo-Json -Depth 6) + "`n"
+  [System.IO.File]::WriteAllText($McpConfigPath, $McpConfigJson, [System.Text.UTF8Encoding]::new($false))
+  Write-Host "    Wrote foreground mcp_config.json -> $ServerEntry"
+}
+
+# --- Install server dependencies -------------------------------------------
 function Invoke-NpmSafe {
   param([string[]]$Arguments)
   $prevEap = $ErrorActionPreference
@@ -29,117 +206,14 @@ function Invoke-NpmSafe {
   }
 }
 
-# Clean up legacy dsh-exec plugin & dsh-workflow skill to prevent duplicate rules/hooks
-if (Test-Path $LegacyDshPlugin) {
-  Write-Host "==> Removing legacy dsh-exec plugin at: $LegacyDshPlugin"
-  try {
-    Remove-Item -Recurse -Force $LegacyDshPlugin -ErrorAction Stop
-  } catch {
-    Write-Warning "    Legacy dsh-exec folder is currently locked by a running process; neutralizing its manifests..."
-    foreach ($rel in @("plugin.json", "mcp_config.json", "hooks.json", "rules\AGENTS.md")) {
-      $p = Join-Path $LegacyDshPlugin $rel
-      if (Test-Path $p) {
-        try { Remove-Item -Force $p -ErrorAction Stop } catch {}
-      }
-    }
-    Write-Warning "    You can delete $LegacyDshPlugin manually after restarting Antigravity."
-  }
-}
-if (Test-Path $LegacySkillTarget) {
-  Write-Host "==> Removing legacy dsh-workflow skill at: $LegacySkillTarget"
-  try { Remove-Item -Recurse -Force $LegacySkillTarget -ErrorAction Stop } catch {}
-}
-
-Write-Host "==> Deploying auto-enabled PiG-ravity plugin to: $PluginTarget"
-New-Item -ItemType Directory -Force -Path $PluginTarget | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $PluginTarget "server") | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $PluginTarget "rules") | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $PluginTarget "hooks") | Out-Null
-
-$PluginSrc = Join-Path $BundleRoot "plugins\pig-ravity"
-Copy-Item -Force (Join-Path $PluginSrc "plugin.json") (Join-Path $PluginTarget "plugin.json")
-Copy-Item -Force (Join-Path $PluginSrc "README.md") (Join-Path $PluginTarget "README.md")
-Copy-Item -Force (Join-Path $PluginSrc "hooks.json") (Join-Path $PluginTarget "hooks.json")
-Copy-Item -Force (Join-Path $PluginSrc "hooks\block-code-writes.mjs") (Join-Path $PluginTarget "hooks\block-code-writes.mjs")
-Copy-Item -Force (Join-Path $PluginSrc "rules\AGENTS.md") (Join-Path $PluginTarget "rules\AGENTS.md")
-
-foreach ($srvFile in @("package.json", "logger.mjs", "config.mjs", "scope-guard.mjs", "repo-map.mjs", "worker.mjs", "usage.mjs", "server.mjs", "usage-app.html")) {
-  Copy-Item -Force (Join-Path $PluginSrc "server\$srvFile") (Join-Path $PluginTarget "server\$srvFile")
-}
-$LockSrc = Join-Path $PluginSrc "server\package-lock.json"
-if (Test-Path $LockSrc) {
-  Copy-Item -Force $LockSrc (Join-Path $PluginTarget "server\package-lock.json")
-}
-
-# Deep-merge config.json: preserve existing user values while adding new defaults
-$ConfigSrc = Join-Path $PluginSrc "config.json"
-$ConfigTarget = Join-Path $PluginTarget "config.json"
-if (-not (Test-Path $ConfigTarget)) {
-  Copy-Item -Force $ConfigSrc $ConfigTarget
-  Write-Host "    Initialized default config.json (opencode-go / deepseek-v4.1-flash)"
+if ($DryRun) {
+  Write-Host "[dry-run] Would install server dependencies (npm ci --omit=dev --no-audit --no-fund, fallback npm install --omit=dev --no-audit --no-fund)"
+} elseif ($SkipNpmInstall) {
+  Write-Host "==> Skipping npm install (-SkipNpmInstall)"
 } else {
-  $env:PIG_CFG_SRC = $ConfigSrc
-  $env:PIG_CFG_DST = $ConfigTarget
-  @'
-const fs = require("node:fs");
-function deepMergeDefaults(defaults, user) {
-  if (!user || typeof user !== "object" || Array.isArray(user)) return user ?? defaults;
-  const out = { ...defaults };
-  for (const [k, v] of Object.entries(user)) {
-    if (
-      v &&
-      typeof v === "object" &&
-      !Array.isArray(v) &&
-      defaults[k] &&
-      typeof defaults[k] === "object" &&
-      !Array.isArray(defaults[k])
-    ) {
-      out[k] = deepMergeDefaults(defaults[k], v);
-    } else {
-      out[k] = v;
-    }
+  if (-not (Get-Command npm -ErrorAction SilentlyContinue)) {
+    Fail "npm is required to install server dependencies (re-run with -SkipNpmInstall to bypass)."
   }
-  return out;
-}
-const defObj = JSON.parse(fs.readFileSync(process.env.PIG_CFG_SRC, "utf8"));
-let userObj = {};
-try { userObj = JSON.parse(fs.readFileSync(process.env.PIG_CFG_DST, "utf8")); } catch {}
-const merged = deepMergeDefaults(defObj, userObj);
-fs.writeFileSync(process.env.PIG_CFG_DST, JSON.stringify(merged, null, 2) + "\n", "utf8");
-'@ | & node -
-  $mergeRc = $LASTEXITCODE
-  Remove-Item Env:\PIG_CFG_SRC, Env:\PIG_CFG_DST -ErrorAction SilentlyContinue
-  if ($mergeRc -ne 0) {
-    throw "Failed to merge config.json (exit $mergeRc)"
-  }
-  Write-Host "    Merged existing user config.json with any new default fields"
-}
-
-# Build machine-specific foreground mcp_config.json (UTF-8 without BOM)
-$ServerEntry = ((Join-Path $PluginTarget "server\server.mjs") -replace '\\', '/')
-$ServerConfig = [ordered]@{
-  command        = "node"
-  args           = @($ServerEntry)
-  enabledTools   = @("pig_list_providers", "pig_repo_map", "pig_run", "opencode_usage")
-  timeoutSeconds = 3600
-}
-
-if (-not [string]::IsNullOrWhiteSpace($DefaultCwd)) {
-  $ServerConfig["cwd"] = ($DefaultCwd -replace '\\', '/')
-}
-
-$McpConfig = [ordered]@{
-  mcpServers = [ordered]@{
-    "pig-ravity" = $ServerConfig
-  }
-}
-
-$McpConfigJson = ($McpConfig | ConvertTo-Json -Depth 6) + "`n"
-$McpConfigPath = Join-Path $PluginTarget "mcp_config.json"
-[System.IO.File]::WriteAllText($McpConfigPath, $McpConfigJson, [System.Text.UTF8Encoding]::new($false))
-Write-Host "    Wrote foreground mcp_config.json -> $ServerEntry"
-
-if (-not $SkipNpmInstall) {
   Write-Host "==> Installing Pi Core & MCP server dependencies in $PluginTarget\server ..."
   Push-Location (Join-Path $PluginTarget "server")
   try {
@@ -148,7 +222,7 @@ if (-not $SkipNpmInstall) {
     if ($rc -ne 0) {
       $rc2 = Invoke-NpmSafe -Arguments @("install", "--omit=dev", "--no-audit", "--no-fund")
       if ($rc2 -ne 0) {
-        throw "npm install failed with exit code $rc2"
+        Fail "npm install failed with exit code $rc2"
       }
     }
   } finally {
@@ -156,10 +230,10 @@ if (-not $SkipNpmInstall) {
   }
 }
 
-$HasOpenCodeKey = -not [string]::IsNullOrWhiteSpace($env:OPENCODE_GO_API_KEY)
-if (-not $HasOpenCodeKey) {
-  $UserKey = [Environment]::GetEnvironmentVariable("OPENCODE_GO_API_KEY", "User")
-  $HasOpenCodeKey = -not [string]::IsNullOrWhiteSpace($UserKey)
+if ($DryRun) {
+  Write-Host ""
+  Write-Host "[dry-run] Dry run complete - no files were modified."
+  exit 0
 }
 
 Write-Host ""
@@ -169,12 +243,7 @@ Write-Host "  Plugin  : $PluginTarget"
 Write-Host "  Config  : $ConfigTarget"
 Write-Host "  Rules   : $PluginTarget\rules\AGENTS.md (always active)"
 Write-Host "  Hook    : $PluginTarget\hooks.json (ask guard + Stop cancel sync)"
-Write-Host "  Tools   : pig_list_providers, pig_repo_map, pig_run, opencode_usage [UI]"
+Write-Host "  Tools   : pig_list_providers, pig_repo_map, pig_run, pig_dashboard, pig_ui_get_state, pig_ui_save_config, pig_ui_set_credential, pig_ui_test_provider"
 Write-Host "  Logs    : $PluginTarget\state\mcp.log (<= 1 MB rolling)"
-if ($HasOpenCodeKey) {
-  Write-Host "  OpenCode: OPENCODE_GO_API_KEY detected"
-} else {
-  Write-Warning "  OpenCode: OPENCODE_GO_API_KEY is NOT set yet."
-  Write-Host '            Run in PowerShell: [Environment]::SetEnvironmentVariable("OPENCODE_GO_API_KEY", "<YOUR_KEY>", "User")'
-}
+Write-Host "  Next    : 打开 Antigravity 侧栏「PiG-ravity」面板 →「配置」页，选择 43+ 内置或自定义供应商并填入 API Key 即可使用（插件已默认自动启用）"
 Write-Host "=========================================="

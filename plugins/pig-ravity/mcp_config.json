@@ -3,13 +3,17 @@
     "pig-ravity": {
       "command": "node",
       "args": [
-        "<REPLACE_WITH_YOUR_HOME>/.gemini/config/plugins/pig-ravity/server/server.mjs"
+        "${PLUGIN_ROOT}/server/server.mjs"
       ],
       "enabledTools": [
         "pig_list_providers",
         "pig_repo_map",
         "pig_run",
-        "opencode_usage"
+        "pig_dashboard",
+        "pig_ui_get_state",
+        "pig_ui_save_config",
+        "pig_ui_set_credential",
+        "pig_ui_test_provider"
       ],
       "timeoutSeconds": 3600
     }

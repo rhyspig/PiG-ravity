@@ -1,81 +1,124 @@
-# PiG-ravity（Antigravity × Pi Core 严格协作插件包）
+<div align="center">
+  <img src="plugins/pig-ravity/assets/logo.png" alt="PiG-ravity" width="64" />
+  <h1>PiG-ravity</h1>
 
-> **给 AI 的一键全局部署指令**：如果用户把本仓库交给你并要求「全局部署」，请直接根据操作系统运行根目录下的 `install.ps1`（Windows）或 `install.sh`（macOS/Linux）。脚本会自动部署默认启用的 `pig-ravity` 插件、清理旧版 `dsh-exec` 插件与 `dsh-workflow` Skill、深度合并保留已有 `config.json`、安装 MCP Server 依赖，并检测 `OPENCODE_GO_API_KEY`。
+  ![License](https://img.shields.io/badge/license-MIT-blue.svg)
+  ![Node](https://img.shields.io/badge/node-%3E%3D%2018-3c873a.svg)
+  ![Providers](https://img.shields.io/badge/Pi%20Providers-43%2B-6d8cff.svg)
+  ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)
+</div>
 
-**PiG-ravity** 是一套**免 Skill、免手动启动、零外部 CLI 依赖、默认全局生效**的 Antigravity 单插件包，核心定位是**“反重力当主管、内置 Pi 当员工”**，专门用于**节省 Antigravity 生成代码与读源码消耗的 Token 额度**：
-
-- **Antigravity（主管 / 验收官）**：默认严禁写代码（常驻规则 + `ask` 弹窗把关），先调 `pig_repo_map` 毫秒级定位代码骨架，再拆单步微指令派给 `pig_run`，亲自验收精简 `git diff` 并管 `git commit`；仅保留浏览器（`browser`）与生图（`image-generator`）等宿主专属 Subagent，禁止拉起 `self`/`research` 子代理消耗双份额度。
-- **Pi 极简员工（`pig_run`，进程内直跑）**：
-  - 彻底替代臃肿的 `dsh`，基于 `@earendil-works/pi-agent-core` + `@earendil-works/pi-ai` + 仅按需导入 Pi 的 4 个成熟工具（`read`、`edit`、`write`、`powershell`/`bash`），**系统提示词精简至 ~300 tokens**，0ms 冷启动；
-  - 默认接入 **OpenCode Go (`opencode-go`) + `deepseek-v4.1-flash`**，同时保留 `pi-ai` 多提供商及 `config.json` 自定义 OpenAI 兼容端点；
-  - **生命周期与反重力严格同步**：前台同步执行（员工没跑完时反重力保持进行中）；点停止反重力时通过 MCP `AbortSignal` + `Stop(USER_CANCELED)` Hook + `stdin/SIGTERM` 三层联动毫秒级停掉 Pi 与子进程；
-  - **双层防越界**：`beforeToolCall` 事前硬拒 `allowed_files` 白名单外写改与 `git commit/push` + Git 快照/SHA-256/重命名逃逸事后自动回滚；
-  - **动态思考强度与自适应护栏**：Antigravity 按复杂度在 DeepSeek 原生三档（`low`/`high`/`max`）中自选，步数上限（`12`/`20`/`30`）与超时（`300s`/`600s`/`900s`）自适应，支持 `session_id` 多轮打回返工。
-- **毫秒级纯静态代码地图（`pig_repo_map`）**：零 LLM 消耗、遵循 `.gitignore`、增量缓存导出符号与骨架，替代笨重初始化的 AOCI-CODE，不污染目标业务仓库。
-- **轻量体积受控日志**：`state/mcp.log` 512 KB 自动轮转（总占用恒 ≤ 1 MB，自动脱敏密钥），报告与会话自动清理防膨胀。
-- **OpenCode Go 用量 UI 面板（`opencode_usage`）**：3 列跨项目 KPI 卡片 + 官方用量内置 7d/30d/90d Tab + 15 秒静默自动刷新 + 60 秒仅成功缓存防 429 + Windows 注册表 Key 热重载免重启。
+让 Antigravity 专注架构规划与代码验收，把耗 Token 的读代码、写代码与测试自动交给内置的轻量 Pi 员工执行。开启插件即无感自动生效，无需每次在对话里口头指定。
 
 ---
 
-## 目录结构
+## 30 秒快速安装
 
-| 路径 | 说明 |
-| :--- | :--- |
-| `plugins/pig-ravity/plugin.json` | 插件清单（默认自动启用，无需手动开关） |
-| `plugins/pig-ravity/config.json` | 默认配置（`opencode-go` / `deepseek-v4.1-flash` / 步数超时 / `mode: "ask"` / `customProviders`） |
-| `plugins/pig-ravity/rules/AGENTS.md` | 常驻全局协作规则（精简省 Token，含 Subagent 限制） |
-| `plugins/pig-ravity/hooks.json` & `hooks/block-code-writes.mjs` | `PreToolUse` (`ask` 弹窗) + `PostToolUse` (3 分钟同轮记忆) + `Stop` (`USER_CANCELED` 取消同步) |
-| `plugins/pig-ravity/server/` | 模块化 MCP Server（`logger.mjs`、`config.mjs`、`scope-guard.mjs`、`repo-map.mjs`、`worker.mjs`、`usage.mjs`、`server.mjs`、`usage-app.html`） |
-| `plugins/pig-ravity/ui-src/` | OpenCode 用量 MCP App 前端源码与 `esbuild` 构建脚本 |
-| `plugins/pig-ravity/tests/run-tests.mjs` | 本地自动化测试套件 |
-| `install.ps1` / `install.sh` | 跨平台一键全局部署脚本（自动清理旧 `dsh-exec` 与 `dsh-workflow`） |
-| `templates/000-template.md` | 可选单步计划参考模板 |
+前置条件：`git` 与 `Node.js >= 18`。
 
----
+### 方式一：发一段提示词给大模型自动安装（推荐）
 
-## 一键全局部署
+复制下面整段提示词发给 Antigravity：
 
-### Windows (PowerShell)
+```text
+请帮我在这台电脑上部署 PiG-ravity（Antigravity 的 Pi 协作插件），仓库地址：https://git.stupidbrain.sbs/FuDie0915/PiG-ravity.git
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1
+请按顺序完成：
+1. 检查本机是否已安装 git 与 Node.js >= 18；如有缺失，先告诉我如何安装。
+2. 若本地还没有仓库，请克隆到合适的目录；若已存在，请执行 git pull 更新到最新代码。
+3. 根据操作系统运行安装脚本：
+   - Windows：powershell -ExecutionPolicy Bypass -File .\install.ps1
+   - macOS / Linux：chmod +x ./install.sh && ./install.sh
+4. 安装完成后汇报部署结果（插件安装路径、依赖是否安装成功、有无报错）。
+5. 提醒我打开 Antigravity 左侧栏或副栏「+」菜单中的「PiG-ravity」面板，切到「配置」页完成供应商、API Key、默认模型与思考强度设置。
 ```
 
-### macOS / Linux
+### 方式二：手动终端安装
+
+**Windows（PowerShell）**
+
+```powershell
+git clone https://git.stupidbrain.sbs/FuDie0915/PiG-ravity.git
+cd PiG-ravity
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+# 仅预览安装步骤，不修改任何文件：
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
+```
+
+**macOS / Linux**
 
 ```bash
+git clone https://git.stupidbrain.sbs/FuDie0915/PiG-ravity.git
+cd PiG-ravity
 chmod +x ./install.sh
 ./install.sh
+# 仅预览安装步骤，不修改任何文件：
+# ./install.sh --dry-run
 ```
 
-脚本会自动完成：
-1. 清理本机旧版 `~/.gemini/config/plugins/dsh-exec` 与 `~/.gemini/config/skills/dsh-workflow`（防止规则和 Hook 冲突）；
-2. 部署 `pig-ravity` 到 `~/.gemini/config/plugins/pig-ravity/`，生成前台同步 `mcp_config.json`；
-3. 首次安装写入默认 `config.json`；重装时深度合并保留用户修改并补齐新字段；
-4. 在插件 `server/` 目录安装 `@earendil-works/pi-*` 与 `@modelcontextprotocol/sdk` 依赖（无需任何全局 CLI）。
+### 升级与卸载
+
+- **升级**：拉取最新代码后重新执行上面的安装命令即可。安装脚本会深度合并配置，保留已有的 `config.json` 与 `state/credentials.json`。
+- **卸载**：
+  - Windows：`.\install.ps1 -Uninstall`
+  - macOS / Linux：`./install.sh --uninstall`
 
 ---
 
-## 配置 OpenCode Go API Key
+## 3 步完成图形化配置
 
-在终端设置用户环境变量（Windows 下支持热重载，换 Key 后直接点面板「刷新」或下次调用 `pig_run` 即可生效）：
+1. 打开 Antigravity 左侧栏或副栏 `+` 菜单中的 **PiG-ravity** 面板。
+2. 切到 **「配置」** 页，从 43+ Pi-AI 内置供应商（DeepSeek、Anthropic、OpenAI、Google、OpenRouter、Z.AI、Qwen、MiniMax、Kimi、OpenCode 等）中选择，或点击 `+` 添加自定义的 OpenAI / Anthropic / Google 兼容端点，填入 API Key 后点击 **「测试」** 验证连通。
+3. 点击选择默认模型与思考强度，立即生效。
 
-```powershell
-# Windows (PowerShell)
-[Environment]::SetEnvironmentVariable("OPENCODE_GO_API_KEY", "<你的_API_KEY>", "User")
-```
+> API Key 独立存储在 `~/.gemini/config/plugins/pig-ravity/state/credentials.json`（不会写入 `config.json`），同时也会自动读取系统环境变量。
+
+---
+
+## 核心能力一览
+
+| 能力 | 用户收益 |
+| :--- | :--- |
+| **无感自动分工省额度** | 插件开启即自动生效：Antigravity 负责规划、拆解与验收，耗 Token 的读代码、写代码、跑测试交给内置 Pi 员工，不再双份烧额度。 |
+| **全 Pi 43+ 供应商 + 自定义端点** | 不绑定任何单一供应商；所有常见供应商与自定义兼容端点都能在面板里图形化配置、一键测试连通性。 |
+| **单插件调用统计面板** | 24h / 7d / 30d / 全部 区间切换，调用趋势图、按模型与项目分布，以及基于本地价格的费用估算。 |
+| **真正只读模式 + 写任务双层护栏** | 只读审查零 shell 风险；写任务通过 `allowed_files` 白名单与 Git 事后回滚双重防范围漂移。 |
+| **毫秒级增量代码地图** | 零 LLM 消耗、遵循 `.gitignore`，快速定位文件与导出符号；停止 Antigravity 时同步中止 Pi，防止后台偷跑继续消耗额度。 |
+
+---
+
+## 日常使用与安全边界
+
+- **默认生效**：直接提需求即可，不用喊口令或手动指定员工。
+- **写入拦截三态**：Antigravity 亲自改代码时的拦截策略可在面板一键切换：
+  - `询问`：每次写入弹窗确认；
+  - `严格`：禁止 Antigravity 直接改代码，一律派给 Pi 员工；
+  - `放行`：不拦截 Antigravity 的写入。
+- **安全边界说明（透明诚实）**：
+  - `read_only` 模式只挂载 `read` / `grep` / `find` / `ls` 四个只读工具，**完全不挂载 shell**。
+  - 写任务需要跑测试与构建命令，因此会挂载 shell；此时 `allowed_files` 事前拦截 + Git 快照事后回滚定位为**防范围漂移的工程护栏**，而不是 OS 容器级沙箱。
+
+---
+
+## 本地开发与开源协议
 
 ```bash
-# macOS / Linux (~/.zshrc 或 ~/.bashrc)
-export OPENCODE_GO_API_KEY="<你的_API_KEY>"
+npm run check      # 语法检查 + UI 产物一致性校验 + 自动化测试
+npm run build:ui   # 重新构建图形化面板产物
+npm test           # 仅运行自动化测试
 ```
 
----
+精简目录结构：
 
-## 日常使用与排查
+```text
+plugins/pig-ravity/   # 插件本体：清单、规则、Hook、MCP Server、面板源码与测试
+install.ps1 / install.sh  # 跨平台安装脚本
+scripts/              # 语法检查、UI 产物校验与配置合并脚本
+templates/            # 可选计划模板
+```
 
-- **自动生效**：无需喊任何口令或 Skill，直接提开发/修 Bug 需求，Antigravity 会先用 `pig_repo_map` 定位，再派 `pig_run` 执行。
-- **让 Antigravity 直接改代码**：用任意自然语言表达想让反重力改即可，Hook 会弹 `ask` 确认框（选 1 放行本轮后续串行写入，选 2 本对话免再确认，选 4 拒绝；也可在 `config.json` 切为 `"strict"`）。
-- **查看 OpenCode 用量 UI**：直接说「查看 OpenCode 用量」，或在右侧边栏 `+` 菜单 / 左侧栏点击 **OpenCode 用量**（前台每 15 秒自动刷新）。
-- **查看轻量排查日志**：位于 `~/.gemini/config/plugins/pig-ravity/state/mcp.log`（总大小 ≤ 1 MB，已自动脱敏密钥）。
-- **Hook 边界说明**：`PreToolUse` Hook 拦截文件写入工具；为保障 Antigravity 可独立跑验收命令和 `git`，未封死 `run_command`，配合 `AGENTS.md` 共同约束。
+更多信息：
+
+- [CONTRIBUTING.md](CONTRIBUTING.md) — 贡献指南与本地开发流程
+- [CHANGELOG.md](CHANGELOG.md) — 版本更新记录
+- [LICENSE](LICENSE) — MIT 开源协议

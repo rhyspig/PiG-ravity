@@ -1,18 +1,15 @@
-# PiG-ravity
+# PiG-ravity v2.0
 
-Antigravity 默认自动启用的单插件包：**Antigravity 当主管、内置 Pi 极简内核当员工**，旨在最大化节省 Antigravity 生成代码与大范围读代码的 Token 额度。
+Antigravity 默认自动启用的单插件包：**Antigravity 当主管、内置 Pi 极简内核当员工**，最大程度节省 Antigravity 生成代码与大范围读代码的 Token 额度。供应商无关，开启即生效。
 
 ## 核心特性
 
-- **极简进程内 Pi 内核（彻底替代 `dsh`）**：基于 `@earendil-works/pi-agent-core` + `@earendil-works/pi-ai` + `@earendil-works/pi-coding-agent` 仅按需导入 4 个工具（`read`、`edit`、`write`、`powershell`/`bash`），**不启动 Pi 的 CLI / TUI / Skills / Extensions / 臃肿默认提示词**；系统提示词压至 ~300 tokens，0ms 启动，零全局 CLI 依赖。
-- **生命周期与 Antigravity 会话严格同步**：
-  - `pig_run` 采用前台同步执行（Pi 没跑完时反重力回合保持进行中）；
-  - 三层同步中止：MCP 原生 `AbortSignal` + `Stop` Hook (`USER_CANCELED`) 信号兜底 + `stdin/SIGTERM` 清理——停止反重力即刻中止 Pi 与子进程，不偷烧额度。
-- **双层防越界 + 硬步数/超时自适应**：
-  - 事前：`beforeToolCall` 在落盘前直接拦截 `allowed_files` 白名单外写改与 `git commit`/`git push`；
-  - 事后：Git 快照 + SHA-256 哈希与重命名逃逸自动回滚（非 Git 目录带告警放行，工具级拦截仍有效）；
-  - Antigravity 按任务复杂度在 DeepSeek 原生三档（`low`/`high`/`max`）中自选思考强度，步数（`12`/`20`/`30`）与超时（`300s`/`600s`/`900s`）自适应；支持 `session_id` 多轮打回返工。
-- **毫秒级纯静态代码地图（`pig_repo_map`）**：零 LLM 消耗、遵循 `.gitignore`、按 `mtime` 增量提取多语言导出符号与目录骨架，不污染业务仓库。
-- **轻量体积受控日志**：`state/mcp.log` 满 512 KB 自动轮转（总占用 ≤ 1 MB，自动脱敏密钥）；单仓库报告保留最近 20 份，会话保留最近 30 个。
-- **零代码红线 + `ask` 弹窗把关**：`rules/AGENTS.md`（含 Subagent 限制）+ `hooks/block-code-writes.mjs`（默认 `ask` 弹窗 + 3 分钟同轮记忆 + 插件目录防篡改）。
-- **OpenCode 用量可视化面板（`opencode_usage`）**：3 列跨项目 KPI 卡片 + 官方用量卡片内置 7d/30d/90d Tab + 15 秒静默自动刷新 + 60 秒仅成功缓存防 429 + Windows 注册表 Key 热重载免重启。
+- **43+ Pi-AI 供应商开箱即用**：内置 43+ 官方 Pi-AI 供应商，并支持自定义 OpenAI 兼容端点；不绑定任何单一供应商，默认供应商与模型在面板中自由切换。
+- **图形化配置与统计面板（`pig_dashboard`）**：一个面板完成供应商/模型/API Key 配置、连通性测试与调用统计（KPI、按模型/项目用量），首次未配置时自动引导到配置页。
+- **无感自动生效的协作流程**：插件开启后无需每次提及，Antigravity 在常规编码、修 Bug、写测试、大范围读代码任务中自动走 `pig_repo_map` → `pig_run` → 独立验收。
+- **极简进程内 Pi 内核**：基于 `@earendil-works/pi-agent-core` / `pi-ai` / `pi-coding-agent` 按需导入 4 个工具，不启动 CLI / TUI / Skills，系统提示词压至 ~300 tokens，零全局 CLI 依赖。
+- **只读零 shell**：`read_only: true` 仅挂载 `read`/`grep`/`find`/`ls`，完全禁用 shell，适合安全代码审查与调研。
+- **写任务防漂移护栏**：`allowed_files` 白名单事前拦截 + Git 快照事后回滚（防越界与重命名逃逸）；硬步数与超时限制；严禁员工执行 `git commit`/`git push`；支持 `session_id` 多轮返工。
+- **生命周期同步**：`pig_run` 前台同步执行，停止 Antigravity 立即中止 Pi 与子进程，不偷烧额度。
+- **毫秒级静态代码地图（`pig_repo_map`）**：零 LLM 消耗、遵循 `.gitignore`、按 `mtime` 增量提取多语言导出符号与目录骨架。
+- **Token 省心**：`rules/AGENTS.md` 精简规范 + 零代码红线 Hook（`ask`/`strict`/`allow`）。

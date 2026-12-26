@@ -1,7 +1,10 @@
 {
-  "name": "pig-ravity-usage-ui",
+  "name": "pig-ravity-dashboard-ui",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=18.0.0"
+  },
   "scripts": {
     "build": "node build.mjs"
   },

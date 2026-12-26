@@ -1,7 +1,8 @@
 {
-  "defaultProvider": "opencode-go",
-  "defaultModel": "deepseek-v4.1-flash",
+  "defaultProvider": "",
+  "defaultModel": "",
   "reasoningEffort": "low",
+  "allowUnrestricted": false,
   "maxStepsByEffort": {
     "low": 12,
     "high": 20,

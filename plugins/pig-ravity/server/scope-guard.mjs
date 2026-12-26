@@ -3,9 +3,45 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 
+export const IS_CASE_INSENSITIVE =
+  process.platform === "win32" || process.platform === "darwin";
+
+function compareKey(p) {
+  const s = String(p ?? "");
+  return IS_CASE_INSENSITIVE ? s.toLowerCase() : s;
+}
+
 export function normalizeRelPath(p) {
   if (typeof p !== "string") return "";
   return p.trim().replaceAll("\\", "/").replace(/^\.\//, "");
+}
+
+/**
+ * Resolve a path to its canonical real path, walking up to the nearest existing
+ * ancestor when the target itself does not exist yet. Prevents symlink escapes.
+ */
+export function canonicalRealpath(targetPath) {
+  const resolved = path.resolve(targetPath);
+  try {
+    return fs.realpathSync.native(resolved);
+  } catch {
+    // fall through to ancestor walk
+  }
+  const tail = [];
+  let cur = resolved;
+  for (let i = 0; i < 512; i++) {
+    const parent = path.dirname(cur);
+    if (parent === cur) return resolved;
+    tail.unshift(path.basename(cur));
+    cur = parent;
+    try {
+      const realParent = fs.realpathSync.native(cur);
+      return tail.length > 0 ? path.join(realParent, ...tail) : realParent;
+    } catch {
+      // keep walking up
+    }
+  }
+  return resolved;
 }
 
 function hashFileSafe(absPath) {
@@ -25,6 +61,7 @@ function parseGitPorcelainZ(cwd) {
     cwd,
     encoding: "utf8",
     timeout: 10000,
+    maxBuffer: 32 * 1024 * 1024,
     stdio: ["ignore", "pipe", "ignore"],
   });
   const statusMap = new Map();
@@ -63,8 +100,8 @@ export function captureRepoSnapshot(targetCwd) {
     return { isGitRepo: false, repoRoot: null, cwdPrefix: "", statusMap: null, dirtyHashes: null };
   }
 
-  const resolvedRoot = path.resolve(repoRoot);
-  const resolvedCwd = path.resolve(targetCwd);
+  const resolvedRoot = canonicalRealpath(repoRoot);
+  const resolvedCwd = canonicalRealpath(targetCwd);
   const rawRel = path.relative(resolvedRoot, resolvedCwd);
   const cwdPrefix =
     rawRel && !rawRel.startsWith("..") && !path.isAbsolute(rawRel)
@@ -85,33 +122,50 @@ export function captureRepoSnapshot(targetCwd) {
       renamedFrom,
       dirtyHashes,
     };
-  } catch {
-    return { isGitRepo: false, repoRoot: resolvedRoot, cwdPrefix, statusMap: null, dirtyHashes: null };
+  } catch (err) {
+    // git rev-parse succeeded: stay isGitRepo=true but surface the status failure.
+    return {
+      isGitRepo: true,
+      repoRoot: resolvedRoot,
+      cwdPrefix,
+      statusMap: null,
+      renamedFrom: new Map(),
+      dirtyHashes: null,
+      gitStatusError: err?.message || String(err),
+    };
   }
 }
 
 function expandAllowedPatterns(allowedFiles, cwdPrefix) {
   const expanded = [];
+  const prefix = normalizeRelPath(cwdPrefix || "").replace(/\/+$/, "");
+  const prefixKey = compareKey(prefix);
   for (const raw of allowedFiles) {
     const pat = normalizeRelPath(raw);
     if (!pat) continue;
-    expanded.push(pat);
-    if (cwdPrefix && !pat.toLowerCase().startsWith(cwdPrefix.toLowerCase() + "/")) {
-      expanded.push(`${cwdPrefix}/${pat}`);
+    if (!prefix) {
+      expanded.push(pat);
+      continue;
+    }
+    const patKey = compareKey(pat);
+    if (patKey === prefixKey || patKey.startsWith(prefixKey + "/")) {
+      expanded.push(pat);
+    } else {
+      // Sub-directory run: scope the pattern strictly under cwdPrefix (never the repo root).
+      expanded.push(`${prefix}/${pat}`);
     }
   }
   return expanded;
 }
 
 export function isPathAllowedByWhitelist(relPath, allowedList) {
-  const norm = normalizeRelPath(relPath);
-  const lower = norm.toLowerCase();
+  const norm = compareKey(normalizeRelPath(relPath));
   for (const rawPattern of allowedList) {
-    const pat = normalizeRelPath(rawPattern).toLowerCase();
+    const pat = compareKey(normalizeRelPath(rawPattern));
     if (!pat) continue;
     if (pat.endsWith("/")) {
-      if (lower.startsWith(pat)) return true;
-    } else if (lower === pat || lower.startsWith(pat + "/")) {
+      if (norm.startsWith(pat)) return true;
+    } else if (norm === pat || norm.startsWith(pat + "/")) {
       return true;
     }
   }
@@ -126,10 +180,13 @@ export function isToolWritePathAllowed(rawToolPath, targetCwd, repoSnapshot, all
   if (typeof rawToolPath !== "string" || !rawToolPath.trim()) {
     return { allowed: false, reason: "missing file path" };
   }
-  const absTarget = path.resolve(targetCwd, rawToolPath.trim());
-  const baseRoot = repoSnapshot?.isGitRepo && repoSnapshot.repoRoot ? repoSnapshot.repoRoot : path.resolve(targetCwd);
-
-  // Never allow writing outside baseRoot (prevents ../ escape)
+  // Never allow writing outside baseRoot (prevents ../ escape and symlink escape)
+  const absTarget = canonicalRealpath(path.resolve(targetCwd, rawToolPath.trim()));
+  const baseRoot = canonicalRealpath(
+    repoSnapshot?.isGitRepo && repoSnapshot.repoRoot
+      ? repoSnapshot.repoRoot
+      : path.resolve(targetCwd)
+  );
   const relFromBase = path.relative(baseRoot, absTarget);
   if (!relFromBase || relFromBase.startsWith("..") || path.isAbsolute(relFromBase)) {
     return {
@@ -138,22 +195,19 @@ export function isToolWritePathAllowed(rawToolPath, targetCwd, repoSnapshot, all
     };
   }
 
+  const normRelFromBase = normalizeRelPath(relFromBase);
+
   if (allowUnrestricted) {
-    return { allowed: true, relPath: normalizeRelPath(relFromBase) };
+    return { allowed: true, relPath: normRelFromBase };
   }
 
   if (!Array.isArray(allowedFiles) || allowedFiles.length === 0) {
     return { allowed: false, reason: "no allowed_files whitelist configured" };
   }
 
-  const normRelFromBase = normalizeRelPath(relFromBase);
-  const relFromCwd = normalizeRelPath(path.relative(path.resolve(targetCwd), absTarget));
   const expanded = expandAllowedPatterns(allowedFiles, repoSnapshot?.cwdPrefix || "");
 
-  if (
-    isPathAllowedByWhitelist(normRelFromBase, expanded) ||
-    isPathAllowedByWhitelist(relFromCwd, allowedFiles)
-  ) {
+  if (isPathAllowedByWhitelist(normRelFromBase, expanded)) {
     return { allowed: true, relPath: normRelFromBase };
   }
 
@@ -163,15 +217,64 @@ export function isToolWritePathAllowed(rawToolPath, targetCwd, repoSnapshot, all
   };
 }
 
-const FORBIDDEN_GIT_CMD_RE =
-  /\bgit\s+(?:(?:-C\s+\S+|-c\s+\S+|--git-dir(?:=|\s+)\S+|--work-tree(?:=|\s+)\S+|-[^\s]+)\s+)*(?:commit|push)\b/i;
+const GIT_PREFIX_ARGS_RE =
+  "(?:(?:-C\\s+\\S+|-c\\s+\\S+|--git-dir(?:=|\\s+)\\S+|--work-tree(?:=|\\s+)\\S+|-[^\\s]+)\\s+)*";
+
+const FORBIDDEN_GIT_CMD_RE = new RegExp(
+  `\\bgit\\s+${GIT_PREFIX_ARGS_RE}(?:commit(?:-tree)?|push|update-ref)\\b`,
+  "i"
+);
+const FORBIDDEN_GIT_RESET_HARD_RE = new RegExp(
+  `\\bgit\\s+${GIT_PREFIX_ARGS_RE}reset\\b[^;&|]*--hard\\b`,
+  "i"
+);
+const FORBIDDEN_GIT_CHECKOUT_PATH_RE = new RegExp(
+  `\\bgit\\s+${GIT_PREFIX_ARGS_RE}checkout\\b[^;&|]*\\s--(?:\\s|$)`,
+  "i"
+);
+const FORBIDDEN_GIT_CLEAN_FORCE_RE = new RegExp(
+  `\\bgit\\s+${GIT_PREFIX_ARGS_RE}clean\\b[^;&|]*(?:--force\\b|(?:^|\\s)-[a-zA-Z]*f)`,
+  "i"
+);
+
+function normalizeCommandForGuard(command) {
+  return command
+    .replace(/\\\r?\n/g, " ")
+    .replace(/["'`]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 
 export function isForbiddenBashCommand(command) {
   if (typeof command !== "string") return { forbidden: false };
-  if (FORBIDDEN_GIT_CMD_RE.test(command)) {
+  const normalized = normalizeCommandForGuard(command);
+  if (!normalized) return { forbidden: false };
+  if (FORBIDDEN_GIT_CMD_RE.test(normalized)) {
     return {
       forbidden: true,
-      reason: "FORBIDDEN_COMMAND: workers are prohibited from running `git commit` or `git push`. Commit authority belongs strictly to Antigravity.",
+      reason:
+        "FORBIDDEN_COMMAND: workers are prohibited from running `git commit`, `git commit-tree`, `git push` or `git update-ref`. Commit authority belongs strictly to Antigravity.",
+    };
+  }
+  if (FORBIDDEN_GIT_RESET_HARD_RE.test(normalized)) {
+    return {
+      forbidden: true,
+      reason:
+        "FORBIDDEN_COMMAND: workers are prohibited from running `git reset --hard` (destructive history/worktree rewrite).",
+    };
+  }
+  if (FORBIDDEN_GIT_CHECKOUT_PATH_RE.test(normalized)) {
+    return {
+      forbidden: true,
+      reason:
+        "FORBIDDEN_COMMAND: workers are prohibited from running `git checkout -- <path>` (destructive worktree overwrite).",
+    };
+  }
+  if (FORBIDDEN_GIT_CLEAN_FORCE_RE.test(normalized)) {
+    return {
+      forbidden: true,
+      reason:
+        "FORBIDDEN_COMMAND: workers are prohibited from running `git clean -f/--force` (destructive untracked file deletion).",
     };
   }
   return { forbidden: false };
@@ -200,12 +303,24 @@ function restoreTrackedPath(repoRoot, relPath) {
 }
 
 export function enforceScopeAndRollback(snapshot, allowedFiles, readOnly) {
-  if (!snapshot || !snapshot.isGitRepo || !snapshot.statusMap) {
+  if (!snapshot || !snapshot.isGitRepo || (!snapshot.statusMap && !snapshot.gitStatusError)) {
     return {
       checked: false,
       reason: "not_a_git_repo",
       rolledBack: [],
       modifiedPreExisting: [],
+      restoreFailed: [],
+      keptAllowed: [],
+    };
+  }
+
+  if (snapshot.gitStatusError || !snapshot.statusMap) {
+    return {
+      checked: false,
+      reason: "git_status_failed",
+      rolledBack: [],
+      modifiedPreExisting: [],
+      restoreFailed: [],
       keptAllowed: [],
     };
   }
@@ -222,6 +337,7 @@ export function enforceScopeAndRollback(snapshot, allowedFiles, readOnly) {
       reason: "unrestricted",
       rolledBack: [],
       modifiedPreExisting: [],
+      restoreFailed: [],
       keptAllowed: [],
     };
   }
@@ -235,12 +351,14 @@ export function enforceScopeAndRollback(snapshot, allowedFiles, readOnly) {
       reason: "git_status_failed",
       rolledBack: [],
       modifiedPreExisting: [],
+      restoreFailed: [],
       keptAllowed: [],
     };
   }
 
   const rolledBack = [];
   const modifiedPreExisting = [];
+  const restoreFailed = [];
   const keptAllowed = [];
   const handledPaths = new Set();
 
@@ -263,13 +381,15 @@ export function enforceScopeAndRollback(snapshot, allowedFiles, readOnly) {
         try {
           fs.rmSync(path.join(snapshot.repoRoot, newPath), { recursive: true, force: true });
         } catch {
-          // ignore
+          restoreFailed.push(`${newPath} (failed to delete renamed file)`);
         }
-      } else {
-        restoreTrackedPath(snapshot.repoRoot, newPath);
+      } else if (!restoreTrackedPath(snapshot.repoRoot, newPath)) {
+        restoreFailed.push(`${newPath} (failed to restore renamed file)`);
       }
       if (!snapshot.statusMap.has(oldPath)) {
-        restoreTrackedPath(snapshot.repoRoot, oldPath);
+        if (!restoreTrackedPath(snapshot.repoRoot, oldPath)) {
+          restoreFailed.push(`${oldPath} (failed to restore rename source)`);
+        }
       }
       rolledBack.push(`${oldPath} -> ${newPath} (reverted rename)`);
       handledPaths.add(newPath);
@@ -300,6 +420,7 @@ export function enforceScopeAndRollback(snapshot, allowedFiles, readOnly) {
         rolledBack.push(`${relPath} (deleted untracked)`);
       } catch {
         modifiedPreExisting.push(`${relPath} (failed to delete untracked)`);
+        restoreFailed.push(`${relPath} (failed to delete untracked)`);
       }
     } else if (beforeXY === undefined) {
       const ok = restoreTrackedPath(snapshot.repoRoot, relPath);
@@ -307,10 +428,21 @@ export function enforceScopeAndRollback(snapshot, allowedFiles, readOnly) {
         rolledBack.push(`${relPath} (reverted)`);
       } else {
         modifiedPreExisting.push(`${relPath} (failed to revert)`);
+        restoreFailed.push(`${relPath} (failed to revert)`);
       }
     } else {
       modifiedPreExisting.push(`${relPath} (pre-existing dirty file modified by worker)`);
     }
+  }
+
+  // 3. Reverse check: pre-existing files that disappeared from post-run status
+  for (const relPath of snapshot.statusMap.keys()) {
+    if (handledPaths.has(relPath)) continue;
+    if (after.statusMap.has(relPath)) continue;
+    if (!readOnly && isPathAllowedByWhitelist(relPath, enforceList)) continue;
+    modifiedPreExisting.push(
+      `${relPath} (pre-existing file deleted or reverted by worker)`
+    );
   }
 
   return {
@@ -318,6 +450,7 @@ export function enforceScopeAndRollback(snapshot, allowedFiles, readOnly) {
     reason: null,
     rolledBack,
     modifiedPreExisting,
+    restoreFailed,
     keptAllowed,
   };
 }
