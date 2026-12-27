@@ -874,7 +874,17 @@ function modelListHtml(entry) {
   const cfg = state.config || {};
   const isDefProv = cfg.defaultProvider === entry.id;
   const effDefault = cfg.defaultModel || entry.defaultModel || "";
-  return filtered
+  const ordered = [...filtered].sort((a, b) => {
+    const aDefault = isDefProv && a.id === effDefault;
+    const bDefault = isDefProv && b.id === effDefault;
+    if (aDefault && !bDefault) return -1;
+    if (bDefault && !aDefault) return 1;
+    return String(a.id || "").localeCompare(String(b.id || ""), undefined, {
+      sensitivity: "base",
+      numeric: true,
+    });
+  });
+  return ordered
     .map((m) => {
       const active = isDefProv && m.id === effDefault;
       const tags = [];

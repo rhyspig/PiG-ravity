@@ -985,6 +985,23 @@ export async function getFullProviderCatalog(
       defaultModel = pluginCfg.defaultModel.trim();
     }
 
+    const enabledDefaultModel =
+      providerId === preferredId && typeof pluginCfg?.defaultModel === "string"
+        ? pluginCfg.defaultModel.trim()
+        : "";
+    catalogModels.sort((a, b) => {
+      const aDefault =
+        Boolean(enabledDefaultModel) && String(a.id) === enabledDefaultModel;
+      const bDefault =
+        Boolean(enabledDefaultModel) && String(b.id) === enabledDefaultModel;
+      if (aDefault && !bDefault) return -1;
+      if (bDefault && !aDefault) return 1;
+      return String(a.id).localeCompare(String(b.id), undefined, {
+        sensitivity: "base",
+        numeric: true,
+      });
+    });
+
     const customEntry = pluginCfg?.customProviders?.[providerId];
     catalog.push({
       id: providerId,

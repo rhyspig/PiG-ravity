@@ -305,6 +305,53 @@ await test("Provider catalog discovers >=40 builtins and detects openai/opencode
   }
 });
 
+await test("Provider catalog sorts models: enabled default first, rest case-insensitive natural order", async () => {
+  const tmp = mkTmp("pig-model-sort-test-");
+  try {
+    const cfgPath = path.join(tmp, "config.json");
+    const cfg = savePluginConfig(
+      {
+        defaultProvider: "sort-test",
+        defaultModel: "gpt-4o",
+        customProviders: {
+          "sort-test": {
+            name: "Sort Test",
+            baseUrl: "https://api.example.com/v1",
+            api: "openai-completions",
+            apiKeyEnv: "SORT_TEST_API_KEY",
+            models: [
+              { id: "zeta" },
+              { id: "alpha" },
+              { id: "gpt-4o" },
+              { id: "model10" },
+              { id: "Model2" },
+              { id: "beta" },
+            ],
+          },
+        },
+      },
+      cfgPath
+    );
+    const catalog = await getFullProviderCatalog(cfg, { stateRoot: tmp });
+    const entry = catalog.find((p) => p.id === "sort-test");
+    assert.ok(entry, "custom provider missing from catalog");
+    const ids = entry.models.map((m) => m.id);
+    assert.equal(
+      ids[0],
+      "gpt-4o",
+      `expected enabled default model first, got ${ids.join(",")}`
+    );
+    const rest = ids.slice(1);
+    assert.deepEqual(
+      rest,
+      ["alpha", "beta", "Model2", "model10", "zeta"],
+      `expected case-insensitive natural order for remaining models, got ${rest.join(",")}`
+    );
+  } finally {
+    rmDir(tmp);
+  }
+});
+
 await test("Custom openai-completions provider resolves and passes requireChatProvider", async () => {
   const tmp = mkTmp("pig-custom-provider-test-");
   try {
