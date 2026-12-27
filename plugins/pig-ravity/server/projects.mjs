@@ -6,6 +6,12 @@ import { isPidAlive } from "./scope-guard.mjs";
 
 const IS_CASE_INSENSITIVE_FS = process.platform === "win32" || process.platform === "darwin";
 
+export const PROJECT_DATA_DIRNAME = ".pig-ravity";
+
+export function getProjectDataDir(projectRoot) {
+  return path.join(projectRoot, PROJECT_DATA_DIRNAME);
+}
+
 export function getDefaultAntigravityProjectsDir() {
   const explicit = process.env.PIG_ANTIGRAVITY_PROJECTS_DIR;
   if (explicit !== undefined && explicit !== null) {
@@ -219,6 +225,126 @@ export function resolveAntigravityProject(cwd, projects, { projectId = "" } = {}
   return null;
 }
 
+function resolveGitCommonDir(projectRoot) {
+  const dotGit = path.join(projectRoot, ".git");
+  let stat;
+  try {
+    stat = fs.statSync(dotGit);
+  } catch {
+    return null;
+  }
+  let gitDir = null;
+  if (stat.isDirectory()) {
+    gitDir = dotGit;
+  } else if (stat.isFile()) {
+    let raw = "";
+    try {
+      raw = fs.readFileSync(dotGit, "utf8");
+    } catch {
+      return null;
+    }
+    const m = raw.match(/^gitdir:\s*(.+)$/im);
+    if (!m) return null;
+    const target = m[1].trim();
+    if (!target) return null;
+    gitDir = path.isAbsolute(target) ? target : path.resolve(projectRoot, target);
+  } else {
+    return null;
+  }
+
+  let commonDir = gitDir;
+  try {
+    const commonFile = path.join(gitDir, "commondir");
+    if (fs.existsSync(commonFile) && fs.statSync(commonFile).isFile()) {
+      const raw = fs.readFileSync(commonFile, "utf8").trim();
+      if (raw) {
+        commonDir = path.isAbsolute(raw) ? raw : path.resolve(gitDir, raw);
+      }
+    }
+  } catch {
+    commonDir = gitDir;
+  }
+  return commonDir;
+}
+
+export function ensureGitInfoExclude(projectRoot, pattern = `${PROJECT_DATA_DIRNAME}/`) {
+  if (typeof projectRoot !== "string" || !projectRoot.trim()) return false;
+  const root = path.resolve(projectRoot);
+  const commonDir = resolveGitCommonDir(root);
+  if (!commonDir) return false;
+
+  const excludePath = path.join(commonDir, "info", "exclude");
+  let existing = "";
+  try {
+    if (fs.existsSync(excludePath)) {
+      const st = fs.statSync(excludePath);
+      if (!st.isFile()) return false;
+      existing = fs.readFileSync(excludePath, "utf8");
+    }
+  } catch {
+    existing = "";
+  }
+
+  const rawPattern = typeof pattern === "string" && pattern.trim() ? pattern.trim() : PROJECT_DATA_DIRNAME;
+  const patternLine = rawPattern.replaceAll("\\", "/").replace(/^\/+/, "");
+  const baseName = patternLine.replace(/\/+$/, "") || PROJECT_DATA_DIRNAME;
+  const alreadyPresent = existing.split(/\r?\n/).some((line) => {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) return false;
+    const clean = trimmed.replace(/^\/+/, "").replace(/\/+$/, "");
+    return clean === baseName;
+  });
+  if (alreadyPresent) return false;
+
+  const suffix = `\n# PiG-ravity local project data\n${patternLine}\n`;
+  const combined =
+    existing.length === 0
+      ? suffix.slice(1)
+      : existing.endsWith("\n")
+        ? `${existing}${suffix}`
+        : `${existing}\n${suffix}`;
+  try {
+    fs.mkdirSync(path.join(commonDir, "info"), { recursive: true });
+    fs.writeFileSync(excludePath, combined, "utf8");
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+export function ensureProjectDataDir(projectRoot) {
+  const dataDir = getProjectDataDir(projectRoot);
+  fs.mkdirSync(dataDir, { recursive: true });
+  ensureGitInfoExclude(projectRoot);
+  return dataDir;
+}
+
+export function resolveProjectDataRoot(
+  targetCwd,
+  { repoRoot = null, antigravityProjectsDir } = {}
+) {
+  const projectsInfo = loadAntigravityProjects(antigravityProjectsDir);
+  const cwdStr = typeof targetCwd === "string" ? targetCwd.trim() : "";
+  let matchedProj = null;
+  if (projectsInfo.active === true) {
+    matchedProj = resolveAntigravityProject(cwdStr, projectsInfo.projects);
+  }
+  let projectRoot;
+  if (matchedProj && matchedProj.root) {
+    projectRoot = matchedProj.root;
+  } else if (typeof repoRoot === "string" && repoRoot.trim()) {
+    projectRoot = repoRoot;
+  } else {
+    projectRoot = path.resolve(cwdStr || ".");
+  }
+  return {
+    projectRoot,
+    dataDir: getProjectDataDir(projectRoot),
+    project: matchedProj,
+    projectsInfo,
+  };
+}
+
 function readJsonSafe(filePath) {
   try {
     return JSON.parse(fs.readFileSync(filePath, "utf8"));
@@ -286,6 +412,120 @@ function extractRepoDirCwd(dirPath) {
   }
 
   return "";
+}
+
+function atomicWriteJsonFile(filePath, data) {
+  try {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random()
+      .toString(36)
+      .slice(2, 8)}.tmp`;
+    fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+    fs.renameSync(tmpPath, filePath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function syncKnownProjectsAndCleanupDeleted(stateRoot, projectsInfo) {
+  const result = {
+    removedProjectDataDirs: [],
+    removedLegacyRepos: [],
+    removedLegacySessions: [],
+  };
+  if (!projectsInfo || projectsInfo.active !== true) return result;
+  const projects = Array.isArray(projectsInfo.projects) ? projectsInfo.projects : [];
+  const knownPath = path.join(stateRoot, "known-projects.json");
+  const prevRaw = readJsonSafe(knownPath);
+  const prevKnown =
+    prevRaw && typeof prevRaw === "object" && !Array.isArray(prevRaw) ? prevRaw : {};
+
+  const currentRootKeys = new Set();
+  const nextKnown = {};
+  for (const proj of projects) {
+    const roots = Array.isArray(proj?.roots) ? proj.roots : [];
+    if (roots.length === 0) continue;
+    const id = String(proj.id || "");
+    const primaryRoot = roots[0]?.raw || "";
+    if (!id || !primaryRoot) continue;
+    nextKnown[id] = { root: primaryRoot, name: proj.name || id };
+    for (const r of roots) {
+      if (r?.raw) currentRootKeys.add(normalizeKey(r.raw));
+    }
+  }
+
+  const seenOldRootKeys = new Set();
+  for (const entry of Object.values(prevKnown)) {
+    const oldRoot = typeof entry?.root === "string" ? entry.root.trim() : "";
+    if (!oldRoot) continue;
+    const rootKey = normalizeKey(oldRoot);
+    if (seenOldRootKeys.has(rootKey)) continue;
+    seenOldRootKeys.add(rootKey);
+    if (currentRootKeys.has(rootKey)) continue;
+    const target = path.join(oldRoot, PROJECT_DATA_DIRNAME);
+    if (path.basename(target) !== PROJECT_DATA_DIRNAME) continue;
+    const resolvedTarget = path.resolve(target);
+    const resolvedRoot = path.resolve(oldRoot);
+    if (!resolvedTarget.startsWith(resolvedRoot + path.sep)) continue;
+    if (!fs.existsSync(resolvedTarget)) continue;
+    if (hasLiveLock(resolvedTarget)) continue;
+    try {
+      fs.rmSync(resolvedTarget, { recursive: true, force: true });
+      result.removedProjectDataDirs.push(resolvedTarget);
+    } catch {
+      // best-effort removal
+    }
+  }
+
+  if (JSON.stringify(prevKnown) !== JSON.stringify(nextKnown)) {
+    atomicWriteJsonFile(knownPath, nextKnown);
+  }
+
+  const cleanupLegacyDir = (dirPath, bucket) => {
+    let entries;
+    try {
+      if (!fs.existsSync(dirPath)) return;
+      if (!fs.statSync(dirPath).isDirectory()) return;
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    let remaining = 0;
+    for (const entry of entries) {
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        if (hasLiveLock(fullPath)) {
+          remaining += 1;
+          continue;
+        }
+        try {
+          fs.rmSync(fullPath, { recursive: true, force: true });
+          bucket.push(fullPath);
+        } catch {
+          remaining += 1;
+        }
+      } else {
+        try {
+          fs.unlinkSync(fullPath);
+          bucket.push(fullPath);
+        } catch {
+          remaining += 1;
+        }
+      }
+    }
+    if (remaining === 0) {
+      try {
+        fs.rmdirSync(dirPath);
+      } catch {
+        // ignore non-empty/race
+      }
+    }
+  };
+
+  cleanupLegacyDir(path.join(stateRoot, "repos"), result.removedLegacyRepos);
+  cleanupLegacyDir(path.join(stateRoot, "sessions"), result.removedLegacySessions);
+  return result;
 }
 
 export function pruneOrphanedProjectArtifacts(stateRoot, projectsInfo) {

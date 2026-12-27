@@ -1,10 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
-  getDefaultAntigravityProjectsDir,
+  ensureProjectDataDir,
+  getProjectDataDir,
   loadAntigravityProjects,
-  pruneOrphanedProjectArtifacts,
   resolveAntigravityProject,
+  syncKnownProjectsAndCleanupDeleted,
 } from "./projects.mjs";
 
 export const LEDGER_FILENAME = "usage-ledger.jsonl";
@@ -56,6 +57,14 @@ function getArchivePath(stateRoot) {
 
 export function getLedgerPath(stateRoot) {
   return path.join(stateRoot, LEDGER_FILENAME);
+}
+
+export function getProjectLedgerPath(projectRoot) {
+  return path.join(projectRoot, ".pig-ravity", LEDGER_FILENAME);
+}
+
+function projectArchivePath(projectRoot) {
+  return getProjectLedgerPath(projectRoot) + ARCHIVE_SUFFIX;
 }
 
 export function clearStatsCache() {
@@ -130,8 +139,12 @@ function readRecordsCached(filePath) {
   return records;
 }
 
-export function rotateLedgerIfNeeded(stateRoot, nowMs = Date.now(), maxBytes = MAX_LEDGER_BYTES) {
-  const ledgerPath = getLedgerPath(stateRoot);
+function rotateLedgerFileIfNeeded(
+  ledgerPath,
+  archivePath,
+  nowMs = Date.now(),
+  maxBytes = MAX_LEDGER_BYTES
+) {
   let stat;
   try {
     stat = fs.statSync(ledgerPath);
@@ -163,9 +176,9 @@ export function rotateLedgerIfNeeded(stateRoot, nowMs = Date.now(), maxBytes = M
     }
   }
 
-  const archivePath = getArchivePath(stateRoot);
   const tmpPath = `${archivePath}.tmp-${process.pid}-${Date.now()}`;
   try {
+    fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
     fs.writeFileSync(tmpPath, kept.length ? kept.join("\n") + "\n" : "", "utf8");
     fs.renameSync(tmpPath, archivePath);
     fs.writeFileSync(ledgerPath, "", "utf8");
@@ -182,35 +195,60 @@ export function rotateLedgerIfNeeded(stateRoot, nowMs = Date.now(), maxBytes = M
   }
 }
 
+export function rotateLedgerIfNeeded(stateRoot, nowMs = Date.now(), maxBytes = MAX_LEDGER_BYTES) {
+  return rotateLedgerFileIfNeeded(
+    getLedgerPath(stateRoot),
+    getArchivePath(stateRoot),
+    nowMs,
+    maxBytes
+  );
+}
+
 export function appendInvocationLedger(
   stateRoot,
   entry,
-  { antigravityProjectsDir } = {}
+  { antigravityProjectsDir, projectRoot } = {}
 ) {
   try {
-    fs.mkdirSync(stateRoot, { recursive: true });
     const now = Date.now();
-    rotateLedgerIfNeeded(stateRoot, now);
     const ts = Number(entry?.ts);
     const cwd = typeof entry?.cwd === "string" ? entry.cwd : "";
     const projectRaw = entry?.project ? String(entry.project) : "";
     let project = projectRaw || (cwd ? path.basename(cwd) || cwd : "");
     let projectId = entry?.projectId != null ? String(entry.projectId) : "";
-    let projectRoot = entry?.projectRoot != null ? String(entry.projectRoot) : "";
+    let projectRootValue = entry?.projectRoot != null ? String(entry.projectRoot) : "";
     const projectsInfo = loadAntigravityProjects(antigravityProjectsDir);
+
+    let targetProjectRoot = null;
+    let targetLedgerPath = null;
+    let targetArchivePath = null;
+
     if (projectsInfo.active === true) {
       const proj = resolveAntigravityProject(cwd, projectsInfo.projects, { projectId });
       if (!proj) return;
       project = proj.name;
       projectId = proj.id;
-      projectRoot = proj.root;
+      projectRootValue = proj.root;
+      targetProjectRoot = proj.root;
+    } else {
+      const explicitRoot =
+        typeof projectRoot === "string" && projectRoot.trim() ? projectRoot.trim() : "";
+      if (explicitRoot && fs.existsSync(explicitRoot)) {
+        targetProjectRoot = explicitRoot;
+        if (!projectRootValue) projectRootValue = explicitRoot;
+      } else {
+        fs.mkdirSync(stateRoot, { recursive: true });
+        targetLedgerPath = getLedgerPath(stateRoot);
+        targetArchivePath = getArchivePath(stateRoot);
+      }
     }
+
     const record = {
       ts: Number.isFinite(ts) ? ts : now,
       cwd,
       project,
       ...(projectId ? { projectId } : {}),
-      ...(projectRoot ? { projectRoot } : {}),
+      ...(projectRootValue ? { projectRoot: projectRootValue } : {}),
       provider: entry?.provider != null ? String(entry.provider) : "",
       model: entry?.model != null ? String(entry.model) : "",
       reasoningEffort: entry?.reasoningEffort != null ? String(entry.reasoningEffort) : "",
@@ -224,7 +262,15 @@ export function appendInvocationLedger(
       costUsd: roundUsd(entry?.costUsd),
       status: String(entry?.status ?? entry?.exitCode ?? "0"),
     };
-    fs.appendFileSync(getLedgerPath(stateRoot), JSON.stringify(record) + "\n", "utf8");
+
+    if (targetProjectRoot) {
+      ensureProjectDataDir(targetProjectRoot);
+      targetLedgerPath = getProjectLedgerPath(targetProjectRoot);
+      targetArchivePath = projectArchivePath(targetProjectRoot);
+    }
+
+    rotateLedgerFileIfNeeded(targetLedgerPath, targetArchivePath, now, MAX_LEDGER_BYTES);
+    fs.appendFileSync(targetLedgerPath, JSON.stringify(record) + "\n", "utf8");
   } catch {
     // best-effort
   }
@@ -232,12 +278,20 @@ export function appendInvocationLedger(
 
 export const appendUsageLedger = appendInvocationLedger;
 
-/** In-process cache of (stateRoot, projectSignature, ledgerSignature) for orphan sync/prune. */
-const antigravitySyncCache = new Map();
+/** In-process cache keyed by stateRoot+projectsDir for maintenance signature dedup. */
+const maintenanceCache = new Map();
 
-function ledgerFilesSignature(stateRoot) {
-  const parts = [];
-  for (const filePath of [getLedgerPath(stateRoot), getArchivePath(stateRoot)]) {
+function maintenanceSignature(stateRoot, projectsInfo) {
+  const parts = [
+    path.resolve(stateRoot),
+    projectsInfo?.projectsDir || "",
+    projectsInfo?.signature || "",
+  ];
+  for (const filePath of [
+    getLedgerPath(stateRoot),
+    getArchivePath(stateRoot),
+    path.join(stateRoot, "known-projects.json"),
+  ]) {
     try {
       const st = fs.statSync(filePath);
       parts.push(st.isFile() ? `${st.mtimeMs}:${st.size}` : "-");
@@ -246,6 +300,141 @@ function ledgerFilesSignature(stateRoot) {
     }
   }
   return parts.join("|");
+}
+
+function maintenanceCacheKey(stateRoot, projectsInfo) {
+  return `${path.resolve(stateRoot)}|${projectsInfo?.projectsDir || ""}`;
+}
+
+function recordDedupKey(rec) {
+  if (!rec || typeof rec !== "object") return "";
+  return [
+    rec.ts ?? "",
+    rec.cwd ?? "",
+    rec.provider ?? "",
+    rec.model ?? "",
+    rec.inputTokens ?? 0,
+    rec.outputTokens ?? 0,
+    rec.steps ?? 0,
+    rec.elapsedMs ?? 0,
+    rec.status ?? "",
+  ].join("|");
+}
+
+function readExistingLedgerKeys(filePath) {
+  const keys = new Set();
+  let rawText = "";
+  try {
+    rawText = fs.readFileSync(filePath, "utf8");
+  } catch {
+    return keys;
+  }
+  for (const line of rawText.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      keys.add(recordDedupKey(JSON.parse(trimmed)));
+    } catch {
+      // skip malformed existing line
+    }
+  }
+  return keys;
+}
+
+export function migrateLegacyGlobalLedgerToProjects(stateRoot, projectsInfo) {
+  const result = { migratedRecords: 0, droppedRecords: 0 };
+  if (!projectsInfo || projectsInfo.active !== true) return result;
+  const projects = Array.isArray(projectsInfo.projects) ? projectsInfo.projects : [];
+  const existingLegacy = [getArchivePath(stateRoot), getLedgerPath(stateRoot)].filter(
+    (filePath) => {
+      try {
+        return fs.statSync(filePath).isFile();
+      } catch {
+        return false;
+      }
+    }
+  );
+  if (existingLegacy.length === 0) return result;
+
+  const perProjectLines = new Map();
+  const existingKeysByRoot = new Map();
+
+  for (const legacyPath of existingLegacy) {
+    let rawText = "";
+    try {
+      rawText = fs.readFileSync(legacyPath, "utf8");
+    } catch {
+      continue;
+    }
+    for (const line of rawText.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        result.droppedRecords += 1;
+        continue;
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        result.droppedRecords += 1;
+        continue;
+      }
+      const proj = resolveAntigravityProject(parsed.cwd, projects, {
+        projectId: parsed.projectId,
+      });
+      if (!proj) {
+        result.droppedRecords += 1;
+        continue;
+      }
+      const ledgerPath = getProjectLedgerPath(proj.root);
+      if (!existingKeysByRoot.has(proj.root)) {
+        const keys = readExistingLedgerKeys(ledgerPath);
+        for (const k of readExistingLedgerKeys(ledgerPath + ARCHIVE_SUFFIX)) keys.add(k);
+        existingKeysByRoot.set(proj.root, keys);
+      }
+      const keys = existingKeysByRoot.get(proj.root);
+      const rec = {
+        ...parsed,
+        project: proj.name,
+        projectId: proj.id,
+        projectRoot: proj.root,
+      };
+      const key = recordDedupKey(rec);
+      if (keys.has(key)) continue;
+      keys.add(key);
+      let bucket = perProjectLines.get(proj.root);
+      if (!bucket) {
+        bucket = { root: proj.root, lines: [] };
+        perProjectLines.set(proj.root, bucket);
+      }
+      bucket.lines.push(JSON.stringify(rec));
+      result.migratedRecords += 1;
+    }
+  }
+
+  for (const bucket of perProjectLines.values()) {
+    if (bucket.lines.length === 0) continue;
+    try {
+      ensureProjectDataDir(bucket.root);
+      const ledgerPath = getProjectLedgerPath(bucket.root);
+      rotateLedgerFileIfNeeded(ledgerPath, ledgerPath + ARCHIVE_SUFFIX);
+      fs.appendFileSync(ledgerPath, bucket.lines.join("\n") + "\n", "utf8");
+      clearStatsCache();
+    } catch {
+      // best-effort migration
+    }
+  }
+
+  for (const legacyPath of existingLegacy) {
+    try {
+      fs.rmSync(legacyPath, { force: true });
+    } catch {
+      // ignore
+    }
+    fileCache.delete(legacyPath);
+  }
+  return result;
 }
 
 export function syncLedgerWithAntigravityProjects(stateRoot, projectsInfo) {
@@ -257,111 +446,53 @@ export function syncLedgerWithAntigravityProjects(stateRoot, projectsInfo) {
     removedSessions: 0,
   };
   if (!projectsInfo || projectsInfo.active !== true) return result;
-  const projects = Array.isArray(projectsInfo.projects) ? projectsInfo.projects : [];
-  const projectSignature =
-    typeof projectsInfo.signature === "string" ? projectsInfo.signature : "";
-  const cacheKey = path.resolve(stateRoot);
-  const preLedgerSignature = ledgerFilesSignature(stateRoot);
-  const cached = antigravitySyncCache.get(cacheKey);
-  if (
-    cached &&
-    cached.projectSignature === projectSignature &&
-    cached.ledgerSignature === preLedgerSignature
-  ) {
+  const cacheKey = maintenanceCacheKey(stateRoot, projectsInfo);
+  const preSignature = maintenanceSignature(stateRoot, projectsInfo);
+  if (maintenanceCache.get(cacheKey) === preSignature) {
     result.skipped = true;
     return result;
   }
+  const migrated = migrateLegacyGlobalLedgerToProjects(stateRoot, projectsInfo);
+  const cleanup = syncKnownProjectsAndCleanupDeleted(stateRoot, projectsInfo);
+  result.removed = migrated.droppedRecords;
+  result.normalized = migrated.migratedRecords;
+  result.removedRepos = cleanup.removedLegacyRepos.length;
+  result.removedSessions = cleanup.removedLegacySessions.length;
+  maintenanceCache.set(cacheKey, maintenanceSignature(stateRoot, projectsInfo));
+  return result;
+}
 
-  let ledgerChanged = false;
-  for (const filePath of [getLedgerPath(stateRoot), getArchivePath(stateRoot)]) {
-    let stat;
-    try {
-      stat = fs.statSync(filePath);
-    } catch {
-      continue;
-    }
-    if (!stat.isFile()) continue;
-    let rawText = "";
-    try {
-      rawText = fs.readFileSync(filePath, "utf8");
-    } catch {
-      continue;
-    }
-    const outLines = [];
-    let changed = false;
-    for (const line of rawText.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      let rec;
-      try {
-        rec = JSON.parse(trimmed);
-      } catch {
-        outLines.push(trimmed);
-        continue;
-      }
-      if (!rec || typeof rec !== "object" || Array.isArray(rec)) {
-        outLines.push(trimmed);
-        continue;
-      }
-      const proj = resolveAntigravityProject(rec.cwd, projects, {
-        projectId: rec.projectId,
-      });
-      if (!proj) {
-        changed = true;
-        result.removed += 1;
-        continue;
-      }
-      let recChanged = false;
-      if (rec.project !== proj.name) {
-        rec.project = proj.name;
-        recChanged = true;
-      }
-      if (rec.projectId !== proj.id) {
-        rec.projectId = proj.id;
-        recChanged = true;
-      }
-      if (rec.projectRoot !== proj.root) {
-        rec.projectRoot = proj.root;
-        recChanged = true;
-      }
-      if (recChanged) {
-        changed = true;
-        result.normalized += 1;
-        outLines.push(JSON.stringify(rec));
-      } else {
-        outLines.push(trimmed);
-      }
-    }
-    if (changed) {
-      const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
-      try {
-        fs.writeFileSync(
-          tmpPath,
-          outLines.length ? outLines.join("\n") + "\n" : "",
-          "utf8"
-        );
-        fs.renameSync(tmpPath, filePath);
-        ledgerChanged = true;
-      } catch {
-        try {
-          fs.rmSync(tmpPath, { force: true });
-        } catch {
-          // ignore tmp cleanup failure
+function readProjectLedgerRecords(projectsInfo) {
+  const projects = Array.isArray(projectsInfo.projects) ? projectsInfo.projects : [];
+  const records = [];
+  const seenFiles = new Set();
+  const caseInsensitive = process.platform === "win32" || process.platform === "darwin";
+  for (const proj of projects) {
+    const roots = Array.isArray(proj?.roots) ? proj.roots : [];
+    if (roots.length === 0) continue;
+    const primaryRoot = roots[0].raw;
+    for (const root of roots) {
+      if (!root?.raw) continue;
+      const dataDir = getProjectDataDir(root.raw);
+      for (const filePath of [
+        path.join(dataDir, `${LEDGER_FILENAME}${ARCHIVE_SUFFIX}`),
+        path.join(dataDir, LEDGER_FILENAME),
+      ]) {
+        const fileKey = caseInsensitive ? filePath.toLowerCase() : filePath;
+        if (seenFiles.has(fileKey)) continue;
+        seenFiles.add(fileKey);
+        for (const rec of readRecordsCached(filePath)) {
+          records.push({
+            ...rec,
+            project: proj.name,
+            projectId: proj.id,
+            projectRoot: primaryRoot,
+          });
         }
       }
     }
   }
-  if (ledgerChanged) clearStatsCache();
-
-  const pruned = pruneOrphanedProjectArtifacts(stateRoot, projectsInfo);
-  result.removedRepos = pruned.removedRepos;
-  result.removedSessions = pruned.removedSessions;
-
-  antigravitySyncCache.set(cacheKey, {
-    projectSignature,
-    ledgerSignature: ledgerFilesSignature(stateRoot),
-  });
-  return result;
+  return records.sort((a, b) => a.ts - b.ts);
 }
 
 function emptyAggregate() {
@@ -476,15 +607,17 @@ export function aggregatePluginStats(
 ) {
   const normalizedRange = VALID_RANGES.includes(range) ? range : "30d";
   const projectsInfo = loadAntigravityProjects(antigravityProjectsDir);
+  let allRecords;
   if (projectsInfo.active === true) {
     syncLedgerWithAntigravityProjects(stateRoot, projectsInfo);
+    allRecords = readProjectLedgerRecords(projectsInfo);
+  } else {
+    const mainPath = getLedgerPath(stateRoot);
+    const archivePath = getArchivePath(stateRoot);
+    allRecords = [...readRecordsCached(archivePath), ...readRecordsCached(mainPath)].sort(
+      (a, b) => a.ts - b.ts,
+    );
   }
-  const mainPath = getLedgerPath(stateRoot);
-  const archivePath = getArchivePath(stateRoot);
-
-  const allRecords = [...readRecordsCached(archivePath), ...readRecordsCached(mainPath)].sort(
-    (a, b) => a.ts - b.ts,
-  );
 
   const span = rangeSpanMs(normalizedRange);
   const cutoff = Number.isFinite(span) ? nowMs - span : -Infinity;
@@ -592,13 +725,13 @@ export function aggregatePluginStats(
     let projectName = rec.project;
     let projectCwd = rec.cwd;
     if (projectsInfo.active === true) {
-      const proj = resolveAntigravityProject(rec.cwd, projectsInfo.projects, {
-        projectId: rec.projectId,
-      });
+      const proj = rec.projectId
+        ? projectsInfo.projects.find((p) => p?.id === rec.projectId)
+        : null;
       if (proj) {
         projectKey = `ag:${proj.id}`;
         projectName = proj.name;
-        projectCwd = proj.root;
+        projectCwd = proj.roots?.[0]?.raw || rec.projectRoot || rec.cwd;
       } else {
         projectKey = `ag:${rec.projectId || rec.projectRoot || rec.cwd || rec.project}`;
         projectName = rec.project;

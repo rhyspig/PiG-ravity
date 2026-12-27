@@ -56,6 +56,12 @@ function hashFileSafe(absPath) {
   }
 }
 
+const PROJECT_DATA_DIRNAME = ".pig-ravity";
+
+function isProjectDataRelPath(relPath) {
+  return relPath === PROJECT_DATA_DIRNAME || relPath.startsWith(`${PROJECT_DATA_DIRNAME}/`);
+}
+
 function parseGitPorcelainZ(cwd) {
   const out = execFileSync("git", ["status", "--porcelain", "-z", "-uall"], {
     cwd,
@@ -72,10 +78,16 @@ function parseGitPorcelainZ(cwd) {
     if (!entry || entry.length < 4) continue;
     const xy = entry.slice(0, 2);
     const filePath = normalizeRelPath(entry.slice(3));
-    if (filePath) statusMap.set(filePath, xy);
+    const filePathIsProjectData = filePath ? isProjectDataRelPath(filePath) : false;
+    if (filePath && !filePathIsProjectData) statusMap.set(filePath, xy);
     if ((xy[0] === "R" || xy[0] === "C") && i + 1 < entries.length) {
       const origPath = normalizeRelPath(entries[i + 1]);
-      if (filePath && origPath) {
+      if (
+        filePath &&
+        origPath &&
+        !filePathIsProjectData &&
+        !isProjectDataRelPath(origPath)
+      ) {
         renamedFrom.set(filePath, origPath);
       }
       i += 1;
@@ -196,6 +208,18 @@ export function isToolWritePathAllowed(rawToolPath, targetCwd, repoSnapshot, all
   }
 
   const normRelFromBase = normalizeRelPath(relFromBase);
+
+  if (isProjectDataRelPath(normRelFromBase)) {
+    const explicitlyAllowed =
+      Array.isArray(allowedFiles) &&
+      allowedFiles.some((p) => normalizeRelPath(p).replace(/\/+$/, "") === PROJECT_DATA_DIRNAME);
+    if (!explicitlyAllowed) {
+      return {
+        allowed: false,
+        reason: `PROJECT_DATA_BLOCKED: "${normRelFromBase}" is inside plugin project data (${PROJECT_DATA_DIRNAME}/) and cannot be modified by workers`,
+      };
+    }
+  }
 
   if (allowUnrestricted) {
     return { allowed: true, relPath: normRelFromBase };

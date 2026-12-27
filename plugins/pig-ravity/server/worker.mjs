@@ -26,6 +26,7 @@ import {
   isToolWritePathAllowed,
 } from "./scope-guard.mjs";
 import { appendInvocationLedger } from "./stats.mjs";
+import { ensureProjectDataDir, resolveProjectDataRoot } from "./projects.mjs";
 
 const MAX_REPORTS_PER_REPO = 20;
 const MAX_SAVED_SESSIONS = 30;
@@ -74,26 +75,18 @@ function normComparePath(targetPath) {
   return IS_CASE_INSENSITIVE_FS ? resolved.toLowerCase() : resolved;
 }
 
-function repoStateDirFor(targetCwd, stateRoot = STATE_ROOT) {
-  const resolved = path.resolve(targetCwd);
-  const key = normComparePath(resolved);
-  const hash = crypto.createHash("sha1").update(key).digest("hex").slice(0, 12);
-  const slug = path.basename(resolved).replace(/[^a-zA-Z0-9._-]/g, "_") || "repo";
-  return path.join(stateRoot, "repos", `${slug}-${hash}`);
-}
-
 function formatLocalIsoForFilename(date = new Date()) {
   const pad = (n, len = 2) => String(n).padStart(len, "0");
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}-${pad(date.getMinutes())}-${pad(date.getSeconds())}-${pad(date.getMilliseconds(), 3)}`;
 }
 
-function getSessionFilePath(sessionId, stateRoot = STATE_ROOT) {
+function getSessionFilePath(sessionId, projectDataDir) {
   const safeId = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_");
-  return path.join(stateRoot, "sessions", `${safeId}.json`);
+  return path.join(projectDataDir, "sessions", `${safeId}.json`);
 }
 
-function loadSessionMessages(sessionId, stateRoot = STATE_ROOT) {
-  const filePath = getSessionFilePath(sessionId, stateRoot);
+function loadSessionMessages(sessionId, projectDataDir) {
+  const filePath = getSessionFilePath(sessionId, projectDataDir);
   if (!fs.existsSync(filePath)) return null;
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
@@ -103,9 +96,9 @@ function loadSessionMessages(sessionId, stateRoot = STATE_ROOT) {
   }
 }
 
-function saveSessionMessages(sessionId, messages, meta, stateRoot = STATE_ROOT) {
+function saveSessionMessages(sessionId, messages, meta, projectDataDir) {
   try {
-    const sessionsDir = path.join(stateRoot, "sessions");
+    const sessionsDir = path.join(projectDataDir, "sessions");
     fs.mkdirSync(sessionsDir, { recursive: true });
     // Keep only serializable non-empty messages, capped by count and total <= 512KB
     let trimmed = Array.isArray(messages) ? messages.slice(-80) : [];
@@ -116,7 +109,7 @@ function saveSessionMessages(sessionId, messages, meta, stateRoot = STATE_ROOT) 
       trimmed = trimmed.slice(1);
       payload = serialize(trimmed);
     }
-    fs.writeFileSync(getSessionFilePath(sessionId, stateRoot), payload, "utf8");
+    fs.writeFileSync(getSessionFilePath(sessionId, projectDataDir), payload, "utf8");
     pruneOldFiles(sessionsDir, MAX_SAVED_SESSIONS, (n) => n.endsWith(".json"));
   } catch {
     // best-effort
@@ -409,25 +402,18 @@ export async function runPiWorkerTask(
     repoSnapshot.isGitRepo && repoSnapshot.repoRoot
       ? repoSnapshot.repoRoot
       : canonicalRealpath(targetCwd);
-  const repoStateDir = repoStateDirFor(lockRoot, stateRoot);
-  const reportsDir = path.join(repoStateDir, "reports");
-  const lockPath = path.join(repoStateDir, "lock");
+  const { projectRoot } = resolveProjectDataRoot(targetCwd, {
+    repoRoot: repoSnapshot.isGitRepo ? repoSnapshot.repoRoot : null,
+  });
+  const projectDataDir = ensureProjectDataDir(projectRoot);
+  const reportsDir = path.join(projectDataDir, "reports");
+  const lockPath = path.join(projectDataDir, "lock");
   fs.mkdirSync(reportsDir, { recursive: true });
 
   const lockResult = acquireLockWithStaleRecovery(lockPath);
   if (!lockResult.acquired) {
     logger?.warn("pig_run.busy", { cwd: targetCwd, reason: lockResult.reason });
     return errorResult(lockResult.reason);
-  }
-
-  try {
-    fs.writeFileSync(
-      path.join(repoStateDir, "meta.json"),
-      JSON.stringify({ cwd: targetCwd, lockRoot, updatedAt: new Date().toISOString() }),
-      "utf8"
-    );
-  } catch {
-    // best-effort meta write
   }
 
   // From here on, EVERYTHING (imports, tools, agent run, session save, rollback,
@@ -454,7 +440,7 @@ export async function runPiWorkerTask(
 
     const resumedMessages =
       typeof session_id === "string" && session_id.trim().length > 0
-        ? loadSessionMessages(sessionId, stateRoot)
+        ? loadSessionMessages(sessionId, projectDataDir)
         : null;
 
     const reportAbsPath = path.join(reportsDir, `${formatLocalIsoForFilename()}.md`);
@@ -761,7 +747,7 @@ export async function runPiWorkerTask(
       sessionId,
       msgs,
       { cwd: targetCwd, provider: resolvedProviderId, model: resolvedModelObj.id },
-      stateRoot
+      projectDataDir
     );
 
     // Layer 2 post-run Git scope verification & auto-rollback
@@ -840,24 +826,28 @@ export async function runPiWorkerTask(
       // best-effort report write
     }
 
-    appendInvocationLedger(stateRoot, {
-      ts: Date.now(),
-      cwd: targetCwd,
-      project: path.basename(lockRoot),
-      projectId: process.env.ANTIGRAVITY_PROJECT_ID || "",
-      provider: resolvedProviderId,
-      model: resolvedModelObj.id,
-      reasoningEffort: effectiveThinkingLevel,
-      readOnly: isReadOnly,
-      steps,
-      elapsedMs,
-      inputTokens: totalInputTokens,
-      outputTokens: totalOutputTokens,
-      cacheReadTokens: totalCacheReadTokens,
-      cacheWriteTokens: totalCacheWriteTokens,
-      costUsd: totalCostUsd,
-      status: statusLabel,
-    });
+    appendInvocationLedger(
+      stateRoot,
+      {
+        ts: Date.now(),
+        cwd: targetCwd,
+        project: path.basename(lockRoot),
+        projectId: process.env.ANTIGRAVITY_PROJECT_ID || "",
+        provider: resolvedProviderId,
+        model: resolvedModelObj.id,
+        reasoningEffort: effectiveThinkingLevel,
+        readOnly: isReadOnly,
+        steps,
+        elapsedMs,
+        inputTokens: totalInputTokens,
+        outputTokens: totalOutputTokens,
+        cacheReadTokens: totalCacheReadTokens,
+        cacheWriteTokens: totalCacheWriteTokens,
+        costUsd: totalCostUsd,
+        status: statusLabel,
+      },
+      { projectRoot }
+    );
 
     logger?.info("pig_run.done", {
       status: statusLabel,

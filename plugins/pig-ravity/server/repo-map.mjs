@@ -1,13 +1,12 @@
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { ensureProjectDataDir, resolveProjectDataRoot } from "./projects.mjs";
 
 const execFileAsync = promisify(execFile);
 
 export const PARSER_VERSION = 2;
-const IS_CASE_INSENSITIVE = process.platform === "win32" || process.platform === "darwin";
 const LOCK_FILES = new Set(["package-lock.json", "pnpm-lock.yaml", "yarn.lock"]);
 
 const DEFAULT_IGNORED_DIRS = new Set([
@@ -26,6 +25,7 @@ const DEFAULT_IGNORED_DIRS = new Set([
   "vendor",
   ".idea",
   ".vscode",
+  ".pig-ravity",
   ".dsh-exec",
   "coverage",
   ".turbo",
@@ -165,14 +165,6 @@ export function extractSymbolsFromSource(relPath, content) {
   return symbols;
 }
 
-function repoHashFor(rootDir) {
-  let norm = path.resolve(rootDir).replaceAll("\\", "/");
-  if (IS_CASE_INSENSITIVE) norm = norm.toLowerCase();
-  const hash = crypto.createHash("sha1").update(norm).digest("hex").slice(0, 12);
-  const slug = path.basename(rootDir).replace(/[^a-zA-Z0-9._-]/g, "_") || "repo";
-  return `${slug}-${hash}`;
-}
-
 function isFilteredOut(rel, basename) {
   const parts = rel.split("/");
   for (const seg of parts) {
@@ -267,6 +259,7 @@ export async function generateRepoMap({
   maxLines = 250,
   refresh = false,
   stateRoot,
+  antigravityProjectsDir,
 }) {
   const startedAt = Date.now();
   const rootDir = path.resolve(cwd);
@@ -289,7 +282,8 @@ export async function generateRepoMap({
   }
 
   const subdirPrefix = hasSubdir ? relScan.replaceAll("\\", "/") + "/" : "";
-  const cacheDir = path.join(stateRoot, "repos", repoHashFor(rootDir));
+  const { projectRoot } = resolveProjectDataRoot(rootDir, { antigravityProjectsDir });
+  const cacheDir = ensureProjectDataDir(projectRoot);
   const cacheJsonPath = path.join(cacheDir, "repo-map.json");
   const cacheTxtPath = path.join(cacheDir, "repo-map.txt");
 
@@ -380,10 +374,6 @@ export async function generateRepoMap({
 
   try {
     await fs.promises.mkdir(cacheDir, { recursive: true });
-    await writeFileAtomic(
-      path.join(cacheDir, "meta.json"),
-      JSON.stringify({ cwd: rootDir, updatedAt: new Date().toISOString() })
-    );
     await writeFileAtomic(
       cacheJsonPath,
       JSON.stringify({ parserVersion: PARSER_VERSION, updatedAt: new Date().toISOString(), files: nextCache })

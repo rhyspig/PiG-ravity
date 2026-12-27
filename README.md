@@ -73,6 +73,8 @@ chmod +x ./install.sh
 
 > API Key 独立存储在 `~/.gemini/config/plugins/pig-ravity/state/credentials.json`（不会写入 `config.json`），同时也会自动读取系统环境变量。
 
+> 各项目的运行数据（代码地图缓存、调用账本、Worker 报告、会话与锁文件）存放在项目根目录的 `.pig-ravity/` 中，插件会自动将该目录写入本地 `.git/info/exclude`，不污染仓库的 Git 状态，也不会修改 `.gitignore`。
+
 支持在面板「配置」页点击 **导出 / 导入** 一键分享包含模型、思考强度、步数超时与写入拦截的完整配置（自动剥离 API Key 与认证头，参考 `templates/model-config.json`）。
 
 ---

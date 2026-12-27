@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import crypto from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -41,13 +40,21 @@ import {
   aggregatePluginStats,
   appendInvocationLedger,
   getLedgerPath,
+  getProjectLedgerPath,
+  migrateLegacyGlobalLedgerToProjects,
   rotateLedgerIfNeeded,
   syncLedgerWithAntigravityProjects,
 } from "../server/stats.mjs";
 import {
+  PROJECT_DATA_DIRNAME,
+  ensureGitInfoExclude,
+  ensureProjectDataDir,
   getDefaultAntigravityProjectsDir,
+  getProjectDataDir,
   loadAntigravityProjects,
   resolveAntigravityProject,
+  resolveProjectDataRoot,
+  syncKnownProjectsAndCleanupDeleted,
   uriToLocalPath,
 } from "../server/projects.mjs";
 import {
@@ -932,8 +939,17 @@ await test("Same Antigravity project merges root + subprojects/subdirs into one 
       opts
     );
 
+    // All writes (root, subproject subdir, projectId fallback) land in the parent project's
+    // <projectRoot>/.pig-ravity/usage-ledger.jsonl, not in the legacy global stateRoot ledger.
+    const sbLedgerPath = path.join(sbRoot, PROJECT_DATA_DIRNAME, "usage-ledger.jsonl");
+    assert.equal(sbLedgerPath, getProjectLedgerPath(sbRoot));
+    assert.equal(fs.existsSync(sbLedgerPath), true);
+    assert.equal(fs.existsSync(getLedgerPath(stateRoot)), false);
+    assert.equal(fs.existsSync(path.join(webDir, PROJECT_DATA_DIRNAME)), false);
+    assert.equal(fs.existsSync(path.join(subRepo, PROJECT_DATA_DIRNAME)), false);
+    assert.equal(fs.existsSync(path.join(outside, PROJECT_DATA_DIRNAME)), false);
     const ledgerLines = fs
-      .readFileSync(getLedgerPath(stateRoot), "utf8")
+      .readFileSync(sbLedgerPath, "utf8")
       .split(/\r?\n/)
       .filter(Boolean);
     assert.equal(ledgerLines.length, 4);
@@ -943,6 +959,8 @@ await test("Same Antigravity project merges root + subprojects/subdirs into one 
       assert.equal(rec.projectId, "proj-sb");
       assert.equal(rec.projectRoot, normalizedLocalPath(sbRoot));
     }
+    // Git exclude stays local (.git/info/exclude) without touching .gitignore.
+    assert.equal(fs.existsSync(path.join(sbRoot, ".gitignore")), false);
 
     const stats = aggregatePluginStats(stateRoot, {
       range: "24h",
@@ -967,7 +985,7 @@ await test("Same Antigravity project merges root + subprojects/subdirs into one 
   }
 });
 
-await test("Deleting an Antigravity project purges ledger/archive records and orphaned state", () => {
+await test("Deleting an Antigravity project removes its .pig-ravity data (with live-lock protection) and legacy state dirs", () => {
   const tmp = mkTmp("pig-ag-delete-");
   const stateRoot = mkTmp("pig-ag-delete-state-");
   try {
@@ -976,33 +994,27 @@ await test("Deleting an Antigravity project purges ledger/archive records and or
     const sbRoot = path.join(tmp, "StupidBrain");
     const sbSub = path.join(sbRoot, "packages", "web");
     const keepRoot = path.join(tmp, "KeepMe");
+    const lockedRoot = path.join(tmp, "LockedProj");
     fs.mkdirSync(sbSub, { recursive: true });
     fs.mkdirSync(keepRoot, { recursive: true });
+    fs.mkdirSync(lockedRoot, { recursive: true });
 
-    fs.writeFileSync(
-      path.join(projectsDir, "sb.json"),
-      JSON.stringify({
-        id: "proj-sb",
-        name: "StupidBrain",
-        projectResources: { resources: [{ folderUri: pathToFileUri(sbRoot) }] },
-      }),
-      "utf8"
-    );
-    fs.writeFileSync(
-      path.join(projectsDir, "keep.json"),
-      JSON.stringify({
-        id: "proj-keep",
-        name: "KeepMe",
-        projectResources: { resources: [{ folderUri: pathToFileUri(keepRoot) }] },
-      }),
-      "utf8"
-    );
+    const writeProject = (file, id, name, root) =>
+      fs.writeFileSync(
+        path.join(projectsDir, file),
+        JSON.stringify({
+          id,
+          name,
+          projectResources: { resources: [{ folderUri: pathToFileUri(root) }] },
+        }),
+        "utf8"
+      );
+    writeProject("sb.json", "proj-sb", "StupidBrain", sbRoot);
+    writeProject("keep.json", "proj-keep", "KeepMe", keepRoot);
+    writeProject("locked.json", "proj-locked", "LockedProj", lockedRoot);
 
     const now = Date.now();
     const HOUR = 60 * 60 * 1000;
-    const ledgerPath = getLedgerPath(stateRoot);
-    const archivePath = `${ledgerPath}.1`;
-    fs.mkdirSync(stateRoot, { recursive: true });
     const recLine = (ts, cwd, model, tokens, cost, status = "0") =>
       JSON.stringify({
         ts,
@@ -1015,84 +1027,66 @@ await test("Deleting an Antigravity project purges ledger/archive records and or
         costUsd: cost,
         status,
       });
+
+    const sbLedger = getProjectLedgerPath(sbRoot);
+    const sbArchive = `${sbLedger}.1`;
+    const keepLedger = getProjectLedgerPath(keepRoot);
+    const keepArchive = `${keepLedger}.1`;
+    fs.mkdirSync(path.dirname(sbLedger), { recursive: true });
+    fs.mkdirSync(path.dirname(keepLedger), { recursive: true });
     fs.writeFileSync(
-      ledgerPath,
+      sbLedger,
       [
         recLine(now - 1 * HOUR, sbRoot, "sb-model", 100, 0.01),
         recLine(now - 2 * HOUR, sbSub, "sb-model", 200, 0.02),
-        recLine(now - 3 * HOUR, keepRoot, "keep-model", 300, 0.03),
       ].join("\n") + "\n",
       "utf8"
     );
     fs.writeFileSync(
-      archivePath,
-      [
-        recLine(now - 20 * HOUR, sbSub, "sb-model", 400, 0.04, "ERROR"),
-        recLine(now - 21 * HOUR, keepRoot, "keep-model", 500, 0.05),
-      ].join("\n") + "\n",
+      sbArchive,
+      `${recLine(now - 20 * HOUR, sbSub, "sb-model", 400, 0.04, "ERROR")}\n`,
+      "utf8"
+    );
+    fs.writeFileSync(
+      keepLedger,
+      `${recLine(now - 3 * HOUR, keepRoot, "keep-model", 300, 0.03)}\n`,
+      "utf8"
+    );
+    fs.writeFileSync(
+      keepArchive,
+      `${recLine(now - 21 * HOUR, keepRoot, "keep-model", 500, 0.05)}\n`,
       "utf8"
     );
 
-    // state/repos fixtures: orphaned (meta), orphaned (repo-map.txt), live-locked, healthy
-    const sbRepoDir = path.join(stateRoot, "repos", "sb-meta");
-    fs.mkdirSync(path.join(sbRepoDir, "reports"), { recursive: true });
-    fs.writeFileSync(
-      path.join(sbRepoDir, "meta.json"),
-      JSON.stringify({
-        cwd: sbSub,
-        lockRoot: normalizedLocalPath(sbSub),
-        updatedAt: new Date().toISOString(),
-      }),
-      "utf8"
-    );
-    fs.writeFileSync(
-      path.join(sbRepoDir, "reports", "2026-01-01T00-00-00-000.md"),
-      `# PiG-ravity Worker Report\n\n- cwd: ${sbRoot}\n`,
-      "utf8"
-    );
+    // Business files must never be touched by project cleanup.
+    fs.writeFileSync(path.join(sbRoot, "business.txt"), "keep me\n", "utf8");
+    fs.writeFileSync(path.join(keepRoot, "business.txt"), "keep me too\n", "utf8");
 
-    const sbMapDir = path.join(stateRoot, "repos", "sb-map");
-    fs.mkdirSync(sbMapDir, { recursive: true });
+    // Live-locked project data must be preserved even after the project is deleted.
+    const lockedDataDir = ensureProjectDataDir(lockedRoot);
     fs.writeFileSync(
-      path.join(sbMapDir, "repo-map.txt"),
-      `# Repo Map (${normalizedLocalPath(sbSub)})\nfiles=1\n`,
-      "utf8"
-    );
-
-    const sbLockedDir = path.join(stateRoot, "repos", "sb-live-lock");
-    fs.mkdirSync(sbLockedDir, { recursive: true });
-    fs.writeFileSync(
-      path.join(sbLockedDir, "meta.json"),
-      JSON.stringify({ cwd: sbRoot, lockRoot: normalizedLocalPath(sbRoot) }),
-      "utf8"
-    );
-    fs.writeFileSync(
-      path.join(sbLockedDir, "lock"),
+      path.join(lockedDataDir, "lock"),
       JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }),
       "utf8"
     );
 
-    const keepRepoDir = path.join(stateRoot, "repos", "keep-ok");
-    fs.mkdirSync(keepRepoDir, { recursive: true });
+    // Legacy stateRoot/repos + sessions fixtures: unreferenced entries are purged,
+    // live-locked entries are preserved.
+    const legacyLiveLockDir = path.join(stateRoot, "repos", "legacy-live");
+    fs.mkdirSync(legacyLiveLockDir, { recursive: true });
     fs.writeFileSync(
-      path.join(keepRepoDir, "repo-map.txt"),
-      `# Repo Map (${normalizedLocalPath(keepRoot)})\nfiles=1\n`,
+      path.join(legacyLiveLockDir, "lock"),
+      JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }),
       "utf8"
     );
+    const legacyRepoDir = path.join(stateRoot, "repos", "legacy-old");
+    fs.mkdirSync(legacyRepoDir, { recursive: true });
+    fs.writeFileSync(path.join(legacyRepoDir, "meta.json"), "{}", "utf8");
+    const legacySessionsDir = path.join(stateRoot, "sessions");
+    fs.mkdirSync(legacySessionsDir, { recursive: true });
+    fs.writeFileSync(path.join(legacySessionsDir, "old.json"), "{}", "utf8");
 
-    fs.mkdirSync(path.join(stateRoot, "sessions"), { recursive: true });
-    fs.writeFileSync(
-      path.join(stateRoot, "sessions", "sb-session.json"),
-      JSON.stringify({ sessionId: "sb-session", cwd: sbSub, messages: [] }),
-      "utf8"
-    );
-    fs.writeFileSync(
-      path.join(stateRoot, "sessions", "keep-session.json"),
-      JSON.stringify({ sessionId: "keep-session", cwd: keepRoot, messages: [] }),
-      "utf8"
-    );
-
-    // Baseline: both projects aggregate
+    // Baseline aggregate creates known-projects.json and records all project roots.
     const before = aggregatePluginStats(stateRoot, {
       range: "all",
       nowMs: now,
@@ -1100,30 +1094,46 @@ await test("Deleting an Antigravity project purges ledger/archive records and or
     });
     assert.equal(before.summary.runs, 5);
     assert.equal(before.byProject.length, 2);
+    const knownPath = path.join(stateRoot, "known-projects.json");
+    assert.equal(fs.existsSync(knownPath), true);
+    const known = JSON.parse(fs.readFileSync(knownPath, "utf8"));
+    assert.equal(known["proj-sb"].root, normalizedLocalPath(sbRoot));
+    assert.equal(known["proj-locked"].root, normalizedLocalPath(lockedRoot));
 
-    // Simulate deleting StupidBrain from Antigravity
+    // Legacy state dirs cleaned while live locks survive.
+    assert.equal(fs.existsSync(legacyRepoDir), false);
+    assert.equal(fs.existsSync(legacyLiveLockDir), true);
+    assert.equal(fs.existsSync(legacySessionsDir), false);
+
+    // Simulate deleting StupidBrain + LockedProj from Antigravity.
     fs.rmSync(path.join(projectsDir, "sb.json"));
+    fs.rmSync(path.join(projectsDir, "locked.json"));
+
+    const cleanup = syncKnownProjectsAndCleanupDeleted(
+      stateRoot,
+      loadAntigravityProjects(projectsDir)
+    );
+    assert.equal(
+      cleanup.removedProjectDataDirs.includes(path.resolve(sbRoot, PROJECT_DATA_DIRNAME)),
+      true
+    );
+    assert.equal(
+      cleanup.removedProjectDataDirs.some((p) => p.includes("LockedProj")),
+      false
+    );
+
+    // Deleted project's data dir removed, business files intact, live-locked dir kept.
+    assert.equal(fs.existsSync(path.join(sbRoot, PROJECT_DATA_DIRNAME)), false);
+    assert.equal(fs.readFileSync(path.join(sbRoot, "business.txt"), "utf8"), "keep me\n");
+    assert.equal(fs.existsSync(lockedDataDir), true);
+    assert.equal(fs.existsSync(keepLedger), true);
+    assert.equal(fs.readFileSync(path.join(keepRoot, "business.txt"), "utf8"), "keep me too\n");
 
     const after = aggregatePluginStats(stateRoot, {
       range: "all",
       nowMs: now,
       antigravityProjectsDir: projectsDir,
     });
-
-    const mainLines = fs
-      .readFileSync(ledgerPath, "utf8")
-      .split(/\r?\n/)
-      .filter(Boolean);
-    const archiveLines = fs
-      .readFileSync(archivePath, "utf8")
-      .split(/\r?\n/)
-      .filter(Boolean);
-    assert.equal(mainLines.length, 1);
-    assert.equal(archiveLines.length, 1);
-    assert.equal(fs.readFileSync(ledgerPath, "utf8").includes("StupidBrain"), false);
-    assert.equal(fs.readFileSync(ledgerPath, "utf8").includes("sb-model"), false);
-    assert.equal(fs.readFileSync(archivePath, "utf8").includes("sb-model"), false);
-
     assert.equal(after.summary.runs, 2);
     assert.equal(after.summary.totalTokens, 800);
     approx(after.summary.costUsd, 0.08);
@@ -1135,17 +1145,11 @@ await test("Deleting an Antigravity project purges ledger/archive records and or
     assert.equal(after.recent.length, 2);
     assert.equal(after.recent.some((r) => r.project === "StupidBrain"), false);
 
-    assert.equal(fs.existsSync(sbRepoDir), false);
-    assert.equal(fs.existsSync(sbMapDir), false);
-    assert.equal(fs.existsSync(sbLockedDir), true);
-    assert.equal(fs.existsSync(keepRepoDir), true);
-    assert.equal(fs.existsSync(path.join(stateRoot, "sessions", "sb-session.json")), false);
-    assert.equal(
-      fs.existsSync(path.join(stateRoot, "sessions", "keep-session.json")),
-      true
-    );
+    const knownAfter = JSON.parse(fs.readFileSync(knownPath, "utf8"));
+    assert.equal(Object.prototype.hasOwnProperty.call(knownAfter, "proj-sb"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(knownAfter, "proj-keep"), true);
 
-    // Cached: no project/ledger change means the next sync is skipped
+    // Cached: no project/ledger change means the next sync is skipped.
     const secondSync = syncLedgerWithAntigravityProjects(
       stateRoot,
       loadAntigravityProjects(projectsDir)
@@ -1155,6 +1159,264 @@ await test("Deleting an Antigravity project purges ledger/archive records and or
   } finally {
     rmDir(tmp);
     rmDir(stateRoot);
+  }
+});
+
+await test("Legacy global ledger migrates losslessly into per-project .pig-ravity ledgers", () => {
+  const tmp = mkTmp("pig-migrate-");
+  const stateRoot = mkTmp("pig-migrate-state-");
+  try {
+    const projectsDir = path.join(tmp, "projects");
+    fs.mkdirSync(projectsDir, { recursive: true });
+    const alphaRoot = path.join(tmp, "Alpha");
+    const betaRoot = path.join(tmp, "Beta");
+    const outside = path.join(tmp, "Outside");
+    fs.mkdirSync(alphaRoot, { recursive: true });
+    fs.mkdirSync(betaRoot, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    const writeProject = (file, id, name, root) =>
+      fs.writeFileSync(
+        path.join(projectsDir, file),
+        JSON.stringify({
+          id,
+          name,
+          projectResources: { resources: [{ folderUri: pathToFileUri(root) }] },
+        }),
+        "utf8"
+      );
+    writeProject("alpha.json", "id-alpha", "Alpha", alphaRoot);
+    writeProject("beta.json", "id-beta", "Beta", betaRoot);
+
+    const now = Date.now();
+    const HOUR = 60 * 60 * 1000;
+    const legacyMain = getLedgerPath(stateRoot);
+    const legacyArchive = `${legacyMain}.1`;
+    fs.mkdirSync(stateRoot, { recursive: true });
+
+    // Pre-existing project record that must dedup against legacy migration.
+    const alphaExisting = {
+      ts: now - 5 * HOUR,
+      cwd: alphaRoot,
+      project: "Alpha",
+      projectId: "id-alpha",
+      projectRoot: normalizedLocalPath(alphaRoot),
+      provider: "prov-a",
+      model: "model-a",
+      steps: 2,
+      elapsedMs: 1200,
+      inputTokens: 111,
+      outputTokens: 22,
+      costUsd: 0.011,
+      status: "0",
+    };
+    const alphaLedger = getProjectLedgerPath(alphaRoot);
+    fs.mkdirSync(path.dirname(alphaLedger), { recursive: true });
+    fs.writeFileSync(alphaLedger, `${JSON.stringify(alphaExisting)}\n`, "utf8");
+
+    const alphaRec1 = {
+      ts: now - 1 * HOUR,
+      cwd: alphaRoot,
+      project: "Alpha",
+      provider: "prov-a",
+      model: "model-a",
+      steps: 3,
+      elapsedMs: 2000,
+      inputTokens: 100,
+      outputTokens: 20,
+      costUsd: 0.01,
+      status: "0",
+    };
+    const alphaRec2 = {
+      ts: now - 2 * HOUR,
+      cwd: path.join(alphaRoot, "packages", "web"),
+      project: "Alpha",
+      provider: "prov-a",
+      model: "model-a2",
+      steps: 1,
+      elapsedMs: 500,
+      inputTokens: 50,
+      outputTokens: 10,
+      costUsd: 0.005,
+      status: "MAX_STEPS_REACHED",
+    };
+    const betaRec = {
+      ts: now - 3 * HOUR,
+      cwd: outside,
+      project: "Beta",
+      projectId: "id-beta",
+      provider: "prov-b",
+      model: "model-b",
+      steps: 4,
+      elapsedMs: 3000,
+      inputTokens: 200,
+      outputTokens: 40,
+      costUsd: 0.02,
+      status: "0",
+    };
+    const orphanRec = {
+      ts: now - 4 * HOUR,
+      cwd: outside,
+      project: "Orphan",
+      provider: "prov-o",
+      model: "model-o",
+      inputTokens: 999,
+      outputTokens: 999,
+      costUsd: 9,
+      status: "0",
+    };
+    fs.writeFileSync(
+      legacyMain,
+      `${[alphaRec1, betaRec, orphanRec, alphaExisting]
+        .map((r) => JSON.stringify(r))
+        .join("\n")}\n{broken-json\n`,
+      "utf8"
+    );
+    fs.writeFileSync(
+      legacyArchive,
+      `${[alphaRec2, alphaRec1].map((r) => JSON.stringify(r)).join("\n")}\n`,
+      "utf8"
+    );
+
+    const projectsInfo = loadAntigravityProjects(projectsDir);
+    const mig = migrateLegacyGlobalLedgerToProjects(stateRoot, projectsInfo);
+    assert.equal(mig.migratedRecords, 3);
+    assert.equal(mig.droppedRecords, 2); // orphan record + malformed line
+    assert.equal(fs.existsSync(legacyMain), false);
+    assert.equal(fs.existsSync(legacyArchive), false);
+
+    const alphaLines = fs
+      .readFileSync(alphaLedger, "utf8")
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    assert.equal(alphaLines.length, 3); // existing + alphaRec1 + alphaRec2 (deduped)
+    for (const rec of alphaLines) {
+      assert.equal(rec.project, "Alpha");
+      assert.equal(rec.projectId, "id-alpha");
+      assert.equal(rec.projectRoot, normalizedLocalPath(alphaRoot));
+    }
+    const alphaSubRec = alphaLines.find((r) => r.model === "model-a2");
+    assert.ok(alphaSubRec);
+    assert.equal(alphaSubRec.status, "MAX_STEPS_REACHED");
+    assert.equal(alphaSubRec.inputTokens, 50);
+    approx(alphaSubRec.costUsd, 0.005);
+
+    const betaLedger = getProjectLedgerPath(betaRoot);
+    const betaLines = fs
+      .readFileSync(betaLedger, "utf8")
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    assert.equal(betaLines.length, 1);
+    assert.equal(betaLines[0].project, "Beta");
+    assert.equal(betaLines[0].projectId, "id-beta");
+    assert.equal(betaLines[0].projectRoot, normalizedLocalPath(betaRoot));
+    assert.equal(betaLines[0].inputTokens, 200);
+    approx(betaLines[0].costUsd, 0.02);
+
+    // Second migration is a no-op and aggregation sees both projects without duplication.
+    const again = migrateLegacyGlobalLedgerToProjects(stateRoot, projectsInfo);
+    assert.equal(again.migratedRecords, 0);
+    const stats = aggregatePluginStats(stateRoot, {
+      range: "all",
+      nowMs: now,
+      antigravityProjectsDir: projectsDir,
+    });
+    assert.equal(stats.summary.runs, 4);
+    assert.equal(stats.byProject.length, 2);
+    assert.equal(stats.summary.inputTokens, 111 + 100 + 50 + 200);
+    assert.equal(stats.summary.outputTokens, 22 + 20 + 10 + 40);
+    approx(stats.summary.costUsd, 0.011 + 0.01 + 0.005 + 0.02);
+    assert.equal(stats.byModel.some((m) => m.model === "model-o"), false);
+  } finally {
+    rmDir(tmp);
+    rmDir(stateRoot);
+  }
+});
+
+await test("ensureGitInfoExclude injects .pig-ravity locally for repos and worktrees, skipping non-git dirs", () => {
+  const tmp = mkTmp("pig-exclude-");
+  try {
+    const repo = path.join(tmp, "repo");
+    fs.mkdirSync(path.join(repo, ".git", "info"), { recursive: true });
+    const excludePath = path.join(repo, ".git", "info", "exclude");
+    fs.writeFileSync(excludePath, "# custom\ncustom.tmp\n", "utf8");
+    assert.equal(ensureGitInfoExclude(repo), true);
+    const content = fs.readFileSync(excludePath, "utf8");
+    assert.match(content, /# custom\ncustom\.tmp/);
+    assert.match(content, /# PiG-ravity local project data\n\.pig-ravity\/\n/);
+    assert.equal(ensureGitInfoExclude(repo), false);
+    assert.equal(fs.readFileSync(excludePath, "utf8"), content);
+    assert.equal(fs.existsSync(path.join(repo, ".gitignore")), false);
+
+    // An existing `.pig-ravity` line (without trailing slash) also counts as present.
+    const repo2 = path.join(tmp, "repo2");
+    fs.mkdirSync(path.join(repo2, ".git", "info"), { recursive: true });
+    const exclude2 = path.join(repo2, ".git", "info", "exclude");
+    fs.writeFileSync(exclude2, ".pig-ravity\n", "utf8");
+    assert.equal(ensureGitInfoExclude(repo2), false);
+    assert.equal(fs.readFileSync(exclude2, "utf8"), ".pig-ravity\n");
+
+    // Worktree/submodule style: .git file -> gitdir + commondir -> main repo info/exclude.
+    const main = path.join(tmp, "main");
+    const worktreeGitDir = path.join(main, ".git", "worktrees", "wt");
+    fs.mkdirSync(worktreeGitDir, { recursive: true });
+    fs.writeFileSync(path.join(worktreeGitDir, "commondir"), "../..\n", "utf8");
+    const wt = path.join(tmp, "wt");
+    fs.mkdirSync(wt, { recursive: true });
+    fs.writeFileSync(
+      path.join(wt, ".git"),
+      `gitdir: ${path.relative(wt, worktreeGitDir).replaceAll("\\", "/")}\n`,
+      "utf8"
+    );
+    assert.equal(ensureGitInfoExclude(wt), true);
+    const mainExclude = path.join(main, ".git", "info", "exclude");
+    assert.equal(fs.existsSync(mainExclude), true);
+    assert.match(fs.readFileSync(mainExclude, "utf8"), /\.pig-ravity\//);
+
+    // Non-git directory is silently skipped.
+    const plain = path.join(tmp, "plain");
+    fs.mkdirSync(plain, { recursive: true });
+    assert.equal(ensureGitInfoExclude(plain), false);
+    assert.equal(fs.existsSync(path.join(plain, ".git")), false);
+    assert.equal(fs.existsSync(path.join(plain, ".pig-ravity")), false);
+    assert.equal(ensureProjectDataDir(plain), getProjectDataDir(plain));
+    assert.equal(fs.existsSync(path.join(plain, ".gitignore")), false);
+
+    // resolveProjectDataRoot: inactive falls back to repoRoot/cwd; active prefers project root.
+    const prevEnv = process.env.PIG_ANTIGRAVITY_PROJECTS_DIR;
+    try {
+      process.env.PIG_ANTIGRAVITY_PROJECTS_DIR = "";
+      assert.equal(
+        resolveProjectDataRoot(path.join(repo, "sub"), { repoRoot: repo }).projectRoot,
+        repo
+      );
+      assert.equal(resolveProjectDataRoot(plain).projectRoot, path.resolve(plain));
+
+      const projectsDir = path.join(tmp, "projects");
+      fs.mkdirSync(projectsDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(projectsDir, "p.json"),
+        JSON.stringify({
+          id: "p1",
+          name: "P1",
+          projectResources: { resources: [{ folderUri: pathToFileUri(plain) }] },
+        }),
+        "utf8"
+      );
+      process.env.PIG_ANTIGRAVITY_PROJECTS_DIR = projectsDir;
+      const r3 = resolveProjectDataRoot(path.join(plain, "nested"), { repoRoot: repo });
+      assert.equal(r3.projectRoot, normalizedLocalPath(plain));
+      assert.equal(r3.project?.id, "p1");
+      assert.equal(r3.dataDir, path.join(normalizedLocalPath(plain), PROJECT_DATA_DIRNAME));
+      const r4 = resolveProjectDataRoot(path.join(tmp, "elsewhere"), { repoRoot: repo });
+      assert.equal(r4.projectRoot, repo);
+      assert.equal(r4.project, null);
+    } finally {
+      process.env.PIG_ANTIGRAVITY_PROJECTS_DIR = prevEnv;
+    }
+  } finally {
+    rmDir(tmp);
   }
 });
 
@@ -1196,8 +1458,87 @@ await test("isToolWritePathAllowed enforces whitelist, traversal and subdir root
       ["package.json"]
     );
     assert.equal(escapePkg.allowed, false);
+
+    // .pig-ravity/ is blocked even when unrestricted or matching a broad whitelist,
+    // unless explicitly listed in allowedFiles.
+    const ledgerPath = `${PROJECT_DATA_DIRNAME}/usage-ledger.jsonl`;
+    const blockedUnrestricted = isToolWritePathAllowed(
+      ledgerPath,
+      base,
+      flatSnap,
+      ["src/"],
+      true
+    );
+    assert.equal(blockedUnrestricted.allowed, false);
+    assert.match(blockedUnrestricted.reason, /PROJECT_DATA_BLOCKED/);
+    const blockedBroad = isToolWritePathAllowed(ledgerPath, base, flatSnap, ["src/"]);
+    assert.equal(blockedBroad.allowed, false);
+    assert.match(blockedBroad.reason, /PROJECT_DATA_BLOCKED/);
+    assert.equal(
+      isToolWritePathAllowed(ledgerPath, base, flatSnap, [`${PROJECT_DATA_DIRNAME}/`]).allowed,
+      true
+    );
+    assert.equal(
+      isToolWritePathAllowed(`${PROJECT_DATA_DIRNAME}-other/x.ts`, base, flatSnap, [
+        `${PROJECT_DATA_DIRNAME}-other/`,
+      ]).allowed,
+      true
+    );
   } finally {
     rmDir(base);
+  }
+});
+
+await test("captureRepoSnapshot and enforceScopeAndRollback ignore .pig-ravity project data", () => {
+  const tmpRepo = mkTmp("pig-guard-pigravity-");
+  try {
+    initGitRepo(tmpRepo);
+    fs.writeFileSync(path.join(tmpRepo, "allowed.txt"), "v1\n");
+    fs.writeFileSync(path.join(tmpRepo, "outside.txt"), "orig\n");
+    git(tmpRepo, ["add", "."]);
+    git(tmpRepo, ["commit", "-m", "init"]);
+
+    // Simulate worker/plugin writing runtime data inside .pig-ravity before snapshot.
+    fs.mkdirSync(path.join(tmpRepo, PROJECT_DATA_DIRNAME), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpRepo, PROJECT_DATA_DIRNAME, "usage-ledger.jsonl"),
+      "{\"ts\":1}\n",
+      "utf8"
+    );
+    fs.writeFileSync(path.join(tmpRepo, "untracked.txt"), "x\n");
+
+    const snap = captureRepoSnapshot(tmpRepo);
+    assert.equal(snap.isGitRepo, true);
+    assert.equal(snap.statusMap.has("untracked.txt"), true);
+    assert.equal(snap.statusMap.has(`${PROJECT_DATA_DIRNAME}/usage-ledger.jsonl`), false);
+    assert.equal(snap.statusMap.has(`${PROJECT_DATA_DIRNAME}/reports/new.md`), false);
+
+    // Runtime writes under .pig-ravity must never be rolled back as scope escapes.
+    fs.writeFileSync(path.join(tmpRepo, "allowed.txt"), "v2\n");
+    fs.writeFileSync(path.join(tmpRepo, "outside.txt"), "bad\n");
+    fs.mkdirSync(path.join(tmpRepo, PROJECT_DATA_DIRNAME, "reports"), { recursive: true });
+    const reportPath = path.join(tmpRepo, PROJECT_DATA_DIRNAME, "reports", "run.md");
+    fs.writeFileSync(reportPath, "report\n", "utf8");
+
+    const res = enforceScopeAndRollback(snap, ["allowed.txt"], false);
+    assert.equal(res.checked, true);
+    assert.deepEqual(res.keptAllowed, ["allowed.txt"]);
+    assert.equal(fs.readFileSync(path.join(tmpRepo, "outside.txt"), "utf8"), "orig\n");
+    assert.equal(fs.readFileSync(reportPath, "utf8"), "report\n");
+    assert.equal(
+      fs.existsSync(path.join(tmpRepo, PROJECT_DATA_DIRNAME, "usage-ledger.jsonl")),
+      true
+    );
+    assert.equal(
+      res.rolledBack.some((x) => x.includes(PROJECT_DATA_DIRNAME)),
+      false
+    );
+    assert.equal(
+      res.modifiedPreExisting.some((x) => x.includes(PROJECT_DATA_DIRNAME)),
+      false
+    );
+  } finally {
+    rmDir(tmpRepo);
   }
 });
 
@@ -1477,17 +1818,6 @@ function makeWorkerDeps({
   };
 }
 
-function computeRepoStateDir(stateRoot, lockRoot) {
-  const resolved = path.resolve(lockRoot);
-  let key = resolved.replaceAll("\\", "/").replace(/\/+$/, "");
-  if (process.platform === "win32" || process.platform === "darwin") {
-    key = key.toLowerCase();
-  }
-  const hash = crypto.createHash("sha1").update(key).digest("hex").slice(0, 12);
-  const slug = path.basename(resolved).replace(/[^a-zA-Z0-9._-]/g, "_") || "repo";
-  return path.join(stateRoot, "repos", `${slug}-${hash}`);
-}
-
 await test("Worker read_only mounts only read/grep/find/ls and writes new-format ledger entry", async () => {
   const tmp = mkTmp("pig-worker-ro-test-");
   const stateRoot = mkTmp("pig-worker-ro-state-");
@@ -1518,8 +1848,18 @@ await test("Worker read_only mounts only read/grep/find/ls and writes new-format
     assert.equal(toolNames.includes("bash"), false);
     assert.equal(toolNames.includes("powershell"), false);
 
+    // Project data (ledger, reports, sessions, lock) lives in <projectRoot>/.pig-ravity/.
+    const dataDir = getProjectDataDir(path.resolve(tmp));
+    assert.equal(fs.existsSync(path.join(dataDir, "lock")), false);
+    const reportFiles = fs
+      .readdirSync(path.join(dataDir, "reports"))
+      .filter((n) => n.endsWith(".md"));
+    assert.ok(reportFiles.length >= 1);
+    assert.equal(fs.existsSync(path.join(stateRoot, "repos")), false);
+    assert.equal(fs.existsSync(path.join(stateRoot, "sessions")), false);
+
     const ledgerLines = fs
-      .readFileSync(getLedgerPath(stateRoot), "utf8")
+      .readFileSync(getProjectLedgerPath(tmp), "utf8")
       .split(/\r?\n/)
       .filter(Boolean);
     assert.ok(ledgerLines.length >= 1);
@@ -1616,8 +1956,7 @@ await test("Worker keeps lock held during rollback, releases it afterward, and n
   const tmp = mkTmp("pig-worker-lock-test-");
   const stateRoot = mkTmp("pig-worker-lock-state-");
   try {
-    const lockRoot = canonicalRealpath(tmp);
-    const lockPath = path.join(computeRepoStateDir(stateRoot, lockRoot), "lock");
+    const lockPath = path.join(getProjectDataDir(path.resolve(tmp)), "lock");
 
     let lockDuringRun = false;
     let lockDuringRollback = false;
@@ -1739,8 +2078,7 @@ await test("Worker shares the same repo lock between repo root and repo/sub", as
     );
     await started;
 
-    const lockRoot = canonicalRealpath(tmpRepo);
-    const lockPath = path.join(computeRepoStateDir(stateRoot, lockRoot), "lock");
+    const lockPath = path.join(getProjectDataDir(canonicalRealpath(tmpRepo)), "lock");
     assert.equal(fs.existsSync(lockPath), true, "root worker should hold the repo lock");
 
     const subResult = await runPiWorkerTask(
@@ -1901,6 +2239,17 @@ await test("generateRepoMap uses git ls-files, nested .gitignore, cache, version
     );
 
     const first = await generateRepoMap({ cwd: tmpRepo, stateRoot: tmpState });
+    // Cache lives in <projectRoot>/.pig-ravity/ and is excluded via .git/info/exclude.
+    const projectDataDir = getProjectDataDir(tmpRepo);
+    assert.equal(
+      first.stats.cachePath,
+      path.join(projectDataDir, "repo-map.txt").replaceAll("\\", "/")
+    );
+    assert.equal(fs.existsSync(path.join(projectDataDir, "repo-map.json")), true);
+    const gitExclude = fs.readFileSync(path.join(tmpRepo, ".git", "info", "exclude"), "utf8");
+    assert.match(gitExclude, /\.pig-ravity\//);
+    assert.equal(fs.existsSync(path.join(tmpRepo, ".gitignore")), true);
+    assert.equal(fs.readdirSync(tmpState).length, 0);
     assert.match(first.text, /src\/auth\.ts \| interface User, fn login, class AuthService/);
     assert.match(first.text, /src\/worker\.py \| class Runner, def run_task/);
     assert.match(first.text, /src\/main\.go \| struct Runner, fn Start/);
@@ -1969,6 +2318,13 @@ await test("generateRepoMap uses git ls-files, nested .gitignore, cache, version
     const fallback = await generateRepoMap({ cwd: tmpNonGit, stateRoot: tmpNonGitState });
     assert.match(fallback.text, /src\/a\.ts \| fn walkFallback/);
     assert.equal(fallback.text.includes("ignored.txt"), false);
+    // Non-git project still caches under .pig-ravity/ without creating any .git artifacts.
+    assert.equal(fs.existsSync(path.join(tmpNonGit, ".git")), false);
+    assert.equal(
+      fs.existsSync(path.join(getProjectDataDir(tmpNonGit), "repo-map.json")),
+      true
+    );
+    assert.equal(fs.readdirSync(tmpNonGitState).length, 0);
   } finally {
     rmDir(tmpRepo);
     rmDir(tmpState);
