@@ -381,6 +381,10 @@ export async function generateRepoMap({
   try {
     await fs.promises.mkdir(cacheDir, { recursive: true });
     await writeFileAtomic(
+      path.join(cacheDir, "meta.json"),
+      JSON.stringify({ cwd: rootDir, updatedAt: new Date().toISOString() })
+    );
+    await writeFileAtomic(
       cacheJsonPath,
       JSON.stringify({ parserVersion: PARSER_VERSION, updatedAt: new Date().toISOString(), files: nextCache })
     );

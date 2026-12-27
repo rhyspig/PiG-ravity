@@ -420,6 +420,16 @@ export async function runPiWorkerTask(
     return errorResult(lockResult.reason);
   }
 
+  try {
+    fs.writeFileSync(
+      path.join(repoStateDir, "meta.json"),
+      JSON.stringify({ cwd: targetCwd, lockRoot, updatedAt: new Date().toISOString() }),
+      "utf8"
+    );
+  } catch {
+    // best-effort meta write
+  }
+
   // From here on, EVERYTHING (imports, tools, agent run, session save, rollback,
   // report, ledger) is inside the single outer try/finally so that lock removal
   // always happens after rollback and persistence have fully completed.
@@ -834,6 +844,7 @@ export async function runPiWorkerTask(
       ts: Date.now(),
       cwd: targetCwd,
       project: path.basename(lockRoot),
+      projectId: process.env.ANTIGRAVITY_PROJECT_ID || "",
       provider: resolvedProviderId,
       model: resolvedModelObj.id,
       reasoningEffort: effectiveThinkingLevel,

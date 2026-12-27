@@ -1,5 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
+import {
+  getDefaultAntigravityProjectsDir,
+  loadAntigravityProjects,
+  pruneOrphanedProjectArtifacts,
+  resolveAntigravityProject,
+} from "./projects.mjs";
 
 export const LEDGER_FILENAME = "usage-ledger.jsonl";
 export const MAX_LEDGER_BYTES = 4 * 1024 * 1024;
@@ -69,6 +75,8 @@ function normalizeRecord(raw) {
     ts,
     cwd,
     project,
+    projectId: raw?.projectId != null ? String(raw.projectId) : "",
+    projectRoot: raw?.projectRoot != null ? String(raw.projectRoot) : "",
     provider: raw?.provider != null ? String(raw.provider) : "",
     model: raw?.model != null ? String(raw.model) : "",
     reasoningEffort: raw?.reasoningEffort != null ? String(raw.reasoningEffort) : "",
@@ -174,7 +182,11 @@ export function rotateLedgerIfNeeded(stateRoot, nowMs = Date.now(), maxBytes = M
   }
 }
 
-export function appendInvocationLedger(stateRoot, entry) {
+export function appendInvocationLedger(
+  stateRoot,
+  entry,
+  { antigravityProjectsDir } = {}
+) {
   try {
     fs.mkdirSync(stateRoot, { recursive: true });
     const now = Date.now();
@@ -182,11 +194,23 @@ export function appendInvocationLedger(stateRoot, entry) {
     const ts = Number(entry?.ts);
     const cwd = typeof entry?.cwd === "string" ? entry.cwd : "";
     const projectRaw = entry?.project ? String(entry.project) : "";
-    const project = projectRaw || (cwd ? path.basename(cwd) || cwd : "");
+    let project = projectRaw || (cwd ? path.basename(cwd) || cwd : "");
+    let projectId = entry?.projectId != null ? String(entry.projectId) : "";
+    let projectRoot = entry?.projectRoot != null ? String(entry.projectRoot) : "";
+    const projectsInfo = loadAntigravityProjects(antigravityProjectsDir);
+    if (projectsInfo.active === true) {
+      const proj = resolveAntigravityProject(cwd, projectsInfo.projects, { projectId });
+      if (!proj) return;
+      project = proj.name;
+      projectId = proj.id;
+      projectRoot = proj.root;
+    }
     const record = {
       ts: Number.isFinite(ts) ? ts : now,
       cwd,
       project,
+      ...(projectId ? { projectId } : {}),
+      ...(projectRoot ? { projectRoot } : {}),
       provider: entry?.provider != null ? String(entry.provider) : "",
       model: entry?.model != null ? String(entry.model) : "",
       reasoningEffort: entry?.reasoningEffort != null ? String(entry.reasoningEffort) : "",
@@ -207,6 +231,138 @@ export function appendInvocationLedger(stateRoot, entry) {
 }
 
 export const appendUsageLedger = appendInvocationLedger;
+
+/** In-process cache of (stateRoot, projectSignature, ledgerSignature) for orphan sync/prune. */
+const antigravitySyncCache = new Map();
+
+function ledgerFilesSignature(stateRoot) {
+  const parts = [];
+  for (const filePath of [getLedgerPath(stateRoot), getArchivePath(stateRoot)]) {
+    try {
+      const st = fs.statSync(filePath);
+      parts.push(st.isFile() ? `${st.mtimeMs}:${st.size}` : "-");
+    } catch {
+      parts.push("-");
+    }
+  }
+  return parts.join("|");
+}
+
+export function syncLedgerWithAntigravityProjects(stateRoot, projectsInfo) {
+  const result = {
+    skipped: false,
+    removed: 0,
+    normalized: 0,
+    removedRepos: 0,
+    removedSessions: 0,
+  };
+  if (!projectsInfo || projectsInfo.active !== true) return result;
+  const projects = Array.isArray(projectsInfo.projects) ? projectsInfo.projects : [];
+  const projectSignature =
+    typeof projectsInfo.signature === "string" ? projectsInfo.signature : "";
+  const cacheKey = path.resolve(stateRoot);
+  const preLedgerSignature = ledgerFilesSignature(stateRoot);
+  const cached = antigravitySyncCache.get(cacheKey);
+  if (
+    cached &&
+    cached.projectSignature === projectSignature &&
+    cached.ledgerSignature === preLedgerSignature
+  ) {
+    result.skipped = true;
+    return result;
+  }
+
+  let ledgerChanged = false;
+  for (const filePath of [getLedgerPath(stateRoot), getArchivePath(stateRoot)]) {
+    let stat;
+    try {
+      stat = fs.statSync(filePath);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile()) continue;
+    let rawText = "";
+    try {
+      rawText = fs.readFileSync(filePath, "utf8");
+    } catch {
+      continue;
+    }
+    const outLines = [];
+    let changed = false;
+    for (const line of rawText.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let rec;
+      try {
+        rec = JSON.parse(trimmed);
+      } catch {
+        outLines.push(trimmed);
+        continue;
+      }
+      if (!rec || typeof rec !== "object" || Array.isArray(rec)) {
+        outLines.push(trimmed);
+        continue;
+      }
+      const proj = resolveAntigravityProject(rec.cwd, projects, {
+        projectId: rec.projectId,
+      });
+      if (!proj) {
+        changed = true;
+        result.removed += 1;
+        continue;
+      }
+      let recChanged = false;
+      if (rec.project !== proj.name) {
+        rec.project = proj.name;
+        recChanged = true;
+      }
+      if (rec.projectId !== proj.id) {
+        rec.projectId = proj.id;
+        recChanged = true;
+      }
+      if (rec.projectRoot !== proj.root) {
+        rec.projectRoot = proj.root;
+        recChanged = true;
+      }
+      if (recChanged) {
+        changed = true;
+        result.normalized += 1;
+        outLines.push(JSON.stringify(rec));
+      } else {
+        outLines.push(trimmed);
+      }
+    }
+    if (changed) {
+      const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+      try {
+        fs.writeFileSync(
+          tmpPath,
+          outLines.length ? outLines.join("\n") + "\n" : "",
+          "utf8"
+        );
+        fs.renameSync(tmpPath, filePath);
+        ledgerChanged = true;
+      } catch {
+        try {
+          fs.rmSync(tmpPath, { force: true });
+        } catch {
+          // ignore tmp cleanup failure
+        }
+      }
+    }
+  }
+  if (ledgerChanged) clearStatsCache();
+
+  const pruned = pruneOrphanedProjectArtifacts(stateRoot, projectsInfo);
+  result.removedRepos = pruned.removedRepos;
+  result.removedSessions = pruned.removedSessions;
+
+  antigravitySyncCache.set(cacheKey, {
+    projectSignature,
+    ledgerSignature: ledgerFilesSignature(stateRoot),
+  });
+  return result;
+}
 
 function emptyAggregate() {
   return {
@@ -314,8 +470,15 @@ function buildSeries(range, records, nowMs) {
   return buckets;
 }
 
-export function aggregatePluginStats(stateRoot, { range = "30d", nowMs = Date.now() } = {}) {
+export function aggregatePluginStats(
+  stateRoot,
+  { range = "30d", nowMs = Date.now(), antigravityProjectsDir } = {}
+) {
   const normalizedRange = VALID_RANGES.includes(range) ? range : "30d";
+  const projectsInfo = loadAntigravityProjects(antigravityProjectsDir);
+  if (projectsInfo.active === true) {
+    syncLedgerWithAntigravityProjects(stateRoot, projectsInfo);
+  }
   const mainPath = getLedgerPath(stateRoot);
   const archivePath = getArchivePath(stateRoot);
 
@@ -425,12 +588,30 @@ export function aggregatePluginStats(stateRoot, { range = "30d", nowMs = Date.no
     p.totalTokens += rec.totalTokens;
     p.costUsd = roundUsd(p.costUsd + rec.costUsd);
 
-    const projectKey = `${rec.cwd}\u0000${rec.project}`;
+    let projectKey;
+    let projectName = rec.project;
+    let projectCwd = rec.cwd;
+    if (projectsInfo.active === true) {
+      const proj = resolveAntigravityProject(rec.cwd, projectsInfo.projects, {
+        projectId: rec.projectId,
+      });
+      if (proj) {
+        projectKey = `ag:${proj.id}`;
+        projectName = proj.name;
+        projectCwd = proj.root;
+      } else {
+        projectKey = `ag:${rec.projectId || rec.projectRoot || rec.cwd || rec.project}`;
+        projectName = rec.project;
+        projectCwd = rec.projectRoot || rec.cwd;
+      }
+    } else {
+      projectKey = `${rec.cwd}\u0000${rec.project}`;
+    }
     let pr = projectMap.get(projectKey);
     if (!pr) {
       pr = {
-        project: rec.project,
-        cwd: rec.cwd,
+        project: projectName,
+        cwd: projectCwd,
         runs: 0,
         inputTokens: 0,
         outputTokens: 0,

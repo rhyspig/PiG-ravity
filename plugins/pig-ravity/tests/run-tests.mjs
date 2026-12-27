@@ -42,7 +42,14 @@ import {
   appendInvocationLedger,
   getLedgerPath,
   rotateLedgerIfNeeded,
+  syncLedgerWithAntigravityProjects,
 } from "../server/stats.mjs";
+import {
+  getDefaultAntigravityProjectsDir,
+  loadAntigravityProjects,
+  resolveAntigravityProject,
+  uriToLocalPath,
+} from "../server/projects.mjs";
 import {
   extractTargetPaths,
   evaluateWriteDecision,
@@ -63,6 +70,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PLUGIN_ROOT = path.resolve(__dirname, "..");
 const HOOK_SCRIPT = path.resolve(PLUGIN_ROOT, "hooks", "block-code-writes.mjs");
+
+// Keep the test suite independent from the host machine's real Antigravity
+// project registry (~/.gemini/config/projects). Tests that need it pass an
+// explicit temporary projects directory.
+process.env.PIG_ANTIGRAVITY_PROJECTS_DIR = "";
 
 let passed = 0;
 async function test(name, fn) {
@@ -121,6 +133,16 @@ function approx(actual, expected, epsilon = 1e-9) {
     Math.abs(actual - expected) < epsilon,
     `expected ${actual} to be within ${epsilon} of ${expected}`
   );
+}
+
+function pathToFileUri(localPath) {
+  const fwd = path.resolve(localPath).replaceAll("\\", "/");
+  if (/^[A-Za-z]:\//.test(fwd)) return `file:///${fwd}`;
+  return `file://${fwd.startsWith("/") ? "" : "/"}${fwd}`;
+}
+
+function normalizedLocalPath(localPath) {
+  return path.resolve(localPath).replaceAll("\\", "/");
 }
 
 // ===========================================================================
@@ -722,6 +744,416 @@ await test("rotateLedgerIfNeeded rotates over-size ledgers, prunes >180d records
     assert.equal(afterAppend.summary.runs, 2);
     assert.equal(afterAppend.summary.inputTokens, 150);
   } finally {
+    rmDir(stateRoot);
+  }
+});
+
+// ===========================================================================
+// 2b. Antigravity project registry, merge & linkage cleanup
+// ===========================================================================
+
+await test("Antigravity projects registry parses folderUri/gitFolder/file URIs and skips sidecar", () => {
+  const tmp = mkTmp("pig-ag-projects-");
+  try {
+    const projectsDir = path.join(tmp, "projects");
+    fs.mkdirSync(projectsDir, { recursive: true });
+    const alphaDir = path.join(tmp, "AlphaApp");
+    const alphaWebDir = path.join(alphaDir, "packages", "web");
+    const betaDir = path.join(tmp, "BetaApp");
+    fs.mkdirSync(alphaWebDir, { recursive: true });
+    fs.mkdirSync(betaDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(projectsDir, "alpha.json"),
+      JSON.stringify({
+        id: "id-alpha",
+        name: "AlphaApp",
+        projectResources: { resources: [{ folderUri: pathToFileUri(alphaDir) }] },
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(projectsDir, "alpha-web.json"),
+      JSON.stringify({
+        id: "id-alpha-web",
+        name: "Alpha Web",
+        projectResources: { resources: [{ folderUri: pathToFileUri(alphaWebDir) }] },
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(projectsDir, "beta.json"),
+      JSON.stringify({
+        id: "id-beta",
+        name: "BetaApp",
+        projectResources: {
+          resources: [
+            { gitFolder: { folderUri: pathToFileUri(betaDir), defaultBranch: "main" } },
+          ],
+        },
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(projectsDir, "sidecar.json"),
+      JSON.stringify({
+        id: "id-sidecar",
+        name: "swarm/swarm_board",
+        projectResources: { resources: [] },
+        sidecar: { sidecarId: "swarm/swarm_board" },
+      }),
+      "utf8"
+    );
+
+    // Env override resolves the default dir; explicit empty disables sync.
+    const prevEnv = process.env.PIG_ANTIGRAVITY_PROJECTS_DIR;
+    try {
+      process.env.PIG_ANTIGRAVITY_PROJECTS_DIR = projectsDir;
+      assert.equal(getDefaultAntigravityProjectsDir(), projectsDir);
+      process.env.PIG_ANTIGRAVITY_PROJECTS_DIR = "";
+      assert.equal(getDefaultAntigravityProjectsDir(), "");
+      assert.equal(loadAntigravityProjects().active, false);
+    } finally {
+      process.env.PIG_ANTIGRAVITY_PROJECTS_DIR = prevEnv;
+    }
+
+    const info = loadAntigravityProjects(projectsDir);
+    assert.equal(info.active, true);
+    assert.ok(info.signature.length > 0);
+    assert.equal(info.projects.length, 3);
+    const alpha = info.projects.find((p) => p.id === "id-alpha");
+    const beta = info.projects.find((p) => p.id === "id-beta");
+    const alphaWeb = info.projects.find((p) => p.id === "id-alpha-web");
+    assert.ok(alpha && beta && alphaWeb);
+    assert.equal(alpha.name, "AlphaApp");
+    assert.equal(alpha.roots.length, 1);
+    assert.equal(alpha.roots[0].raw, normalizedLocalPath(alphaDir));
+    assert.equal(beta.name, "BetaApp");
+    assert.equal(beta.roots.length, 1);
+    assert.equal(beta.roots[0].raw, normalizedLocalPath(betaDir));
+    assert.equal(info.projects.some((p) => p.id === "id-sidecar"), false);
+
+    // file:///d%3A/... Windows drive encoding plus plain local path passthrough
+    const decoded = uriToLocalPath("file:///d%3A/Document/MyProject/PiG-ravity")
+      .replaceAll("\\", "/")
+      .toLowerCase();
+    assert.ok(
+      decoded.includes("d:/document/myproject/pig-ravity"),
+      `unexpected decoded path: ${decoded}`
+    );
+    assert.equal(uriToLocalPath("relative/plain/path"), "relative/plain/path");
+
+    // Nested project: longest root wins
+    const webResolved = resolveAntigravityProject(alphaWebDir, info.projects);
+    assert.equal(webResolved.id, "id-alpha-web");
+    assert.equal(webResolved.root, normalizedLocalPath(alphaWebDir));
+    const alphaSubResolved = resolveAntigravityProject(
+      path.join(alphaDir, "src", "nested"),
+      info.projects
+    );
+    assert.equal(alphaSubResolved.id, "id-alpha");
+    assert.equal(alphaSubResolved.root, normalizedLocalPath(alphaDir));
+    assert.equal(resolveAntigravityProject(path.join(tmp, "Elsewhere"), info.projects), null);
+
+    // projectId fallback when cwd is outside all registered roots
+    const viaId = resolveAntigravityProject(path.join(tmp, "Elsewhere"), info.projects, {
+      projectId: "id-beta",
+    });
+    assert.equal(viaId.id, "id-beta");
+    assert.equal(viaId.root, normalizedLocalPath(betaDir));
+  } finally {
+    rmDir(tmp);
+  }
+});
+
+await test("Same Antigravity project merges root + subprojects/subdirs into one byProject row", () => {
+  const tmp = mkTmp("pig-ag-merge-");
+  const stateRoot = mkTmp("pig-ag-merge-state-");
+  try {
+    const projectsDir = path.join(tmp, "projects");
+    fs.mkdirSync(projectsDir, { recursive: true });
+    const sbRoot = path.join(tmp, "StupidBrain");
+    const webDir = path.join(sbRoot, "packages", "web");
+    const subRepo = path.join(sbRoot, "sub-repo");
+    const outside = path.join(tmp, "Outside");
+    fs.mkdirSync(webDir, { recursive: true });
+    fs.mkdirSync(subRepo, { recursive: true });
+    fs.mkdirSync(outside, { recursive: true });
+    fs.writeFileSync(
+      path.join(projectsDir, "sb.json"),
+      JSON.stringify({
+        id: "proj-sb",
+        name: "StupidBrain",
+        projectResources: {
+          resources: [
+            { gitFolder: { folderUri: pathToFileUri(sbRoot), defaultBranch: "main" } },
+          ],
+        },
+      }),
+      "utf8"
+    );
+
+    const now = Date.now();
+    const baseTs = now - 60 * 60 * 1000;
+    const common = { provider: "prov-x", model: "model-x", status: "0" };
+    const opts = { antigravityProjectsDir: projectsDir };
+    appendInvocationLedger(
+      stateRoot,
+      { ...common, ts: baseTs, cwd: sbRoot, inputTokens: 100, outputTokens: 50, costUsd: 0.01 },
+      opts
+    );
+    appendInvocationLedger(
+      stateRoot,
+      { ...common, ts: baseTs + 1000, cwd: webDir, inputTokens: 200, outputTokens: 100, costUsd: 0.02 },
+      opts
+    );
+    appendInvocationLedger(
+      stateRoot,
+      { ...common, ts: baseTs + 2000, cwd: subRepo, inputTokens: 300, outputTokens: 150, costUsd: 0.03 },
+      opts
+    );
+    appendInvocationLedger(
+      stateRoot,
+      {
+        ...common,
+        ts: baseTs + 3000,
+        cwd: outside,
+        projectId: "proj-sb",
+        inputTokens: 40,
+        outputTokens: 10,
+        costUsd: 0.005,
+      },
+      opts
+    );
+    // Outside every Antigravity project without projectId: skipped in active mode.
+    appendInvocationLedger(
+      stateRoot,
+      { ...common, ts: baseTs + 4000, cwd: outside, inputTokens: 999, outputTokens: 999, costUsd: 9 },
+      opts
+    );
+
+    const ledgerLines = fs
+      .readFileSync(getLedgerPath(stateRoot), "utf8")
+      .split(/\r?\n/)
+      .filter(Boolean);
+    assert.equal(ledgerLines.length, 4);
+    for (const line of ledgerLines) {
+      const rec = JSON.parse(line);
+      assert.equal(rec.project, "StupidBrain");
+      assert.equal(rec.projectId, "proj-sb");
+      assert.equal(rec.projectRoot, normalizedLocalPath(sbRoot));
+    }
+
+    const stats = aggregatePluginStats(stateRoot, {
+      range: "24h",
+      nowMs: now,
+      antigravityProjectsDir: projectsDir,
+    });
+    assert.equal(stats.summary.runs, 4);
+    assert.equal(stats.summary.inputTokens, 640);
+    assert.equal(stats.summary.outputTokens, 310);
+    assert.equal(stats.summary.totalTokens, 950);
+    approx(stats.summary.costUsd, 0.065);
+    assert.equal(stats.byProject.length, 1);
+    const sb = stats.byProject[0];
+    assert.equal(sb.project, "StupidBrain");
+    assert.equal(sb.cwd, normalizedLocalPath(sbRoot));
+    assert.equal(sb.runs, 4);
+    assert.equal(sb.totalTokens, 950);
+    approx(sb.costUsd, 0.065);
+  } finally {
+    rmDir(tmp);
+    rmDir(stateRoot);
+  }
+});
+
+await test("Deleting an Antigravity project purges ledger/archive records and orphaned state", () => {
+  const tmp = mkTmp("pig-ag-delete-");
+  const stateRoot = mkTmp("pig-ag-delete-state-");
+  try {
+    const projectsDir = path.join(tmp, "projects");
+    fs.mkdirSync(projectsDir, { recursive: true });
+    const sbRoot = path.join(tmp, "StupidBrain");
+    const sbSub = path.join(sbRoot, "packages", "web");
+    const keepRoot = path.join(tmp, "KeepMe");
+    fs.mkdirSync(sbSub, { recursive: true });
+    fs.mkdirSync(keepRoot, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(projectsDir, "sb.json"),
+      JSON.stringify({
+        id: "proj-sb",
+        name: "StupidBrain",
+        projectResources: { resources: [{ folderUri: pathToFileUri(sbRoot) }] },
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(projectsDir, "keep.json"),
+      JSON.stringify({
+        id: "proj-keep",
+        name: "KeepMe",
+        projectResources: { resources: [{ folderUri: pathToFileUri(keepRoot) }] },
+      }),
+      "utf8"
+    );
+
+    const now = Date.now();
+    const HOUR = 60 * 60 * 1000;
+    const ledgerPath = getLedgerPath(stateRoot);
+    const archivePath = `${ledgerPath}.1`;
+    fs.mkdirSync(stateRoot, { recursive: true });
+    const recLine = (ts, cwd, model, tokens, cost, status = "0") =>
+      JSON.stringify({
+        ts,
+        cwd,
+        project: path.basename(cwd),
+        provider: "prov",
+        model,
+        inputTokens: tokens,
+        outputTokens: 0,
+        costUsd: cost,
+        status,
+      });
+    fs.writeFileSync(
+      ledgerPath,
+      [
+        recLine(now - 1 * HOUR, sbRoot, "sb-model", 100, 0.01),
+        recLine(now - 2 * HOUR, sbSub, "sb-model", 200, 0.02),
+        recLine(now - 3 * HOUR, keepRoot, "keep-model", 300, 0.03),
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      archivePath,
+      [
+        recLine(now - 20 * HOUR, sbSub, "sb-model", 400, 0.04, "ERROR"),
+        recLine(now - 21 * HOUR, keepRoot, "keep-model", 500, 0.05),
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    // state/repos fixtures: orphaned (meta), orphaned (repo-map.txt), live-locked, healthy
+    const sbRepoDir = path.join(stateRoot, "repos", "sb-meta");
+    fs.mkdirSync(path.join(sbRepoDir, "reports"), { recursive: true });
+    fs.writeFileSync(
+      path.join(sbRepoDir, "meta.json"),
+      JSON.stringify({
+        cwd: sbSub,
+        lockRoot: normalizedLocalPath(sbSub),
+        updatedAt: new Date().toISOString(),
+      }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(sbRepoDir, "reports", "2026-01-01T00-00-00-000.md"),
+      `# PiG-ravity Worker Report\n\n- cwd: ${sbRoot}\n`,
+      "utf8"
+    );
+
+    const sbMapDir = path.join(stateRoot, "repos", "sb-map");
+    fs.mkdirSync(sbMapDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sbMapDir, "repo-map.txt"),
+      `# Repo Map (${normalizedLocalPath(sbSub)})\nfiles=1\n`,
+      "utf8"
+    );
+
+    const sbLockedDir = path.join(stateRoot, "repos", "sb-live-lock");
+    fs.mkdirSync(sbLockedDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(sbLockedDir, "meta.json"),
+      JSON.stringify({ cwd: sbRoot, lockRoot: normalizedLocalPath(sbRoot) }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(sbLockedDir, "lock"),
+      JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }),
+      "utf8"
+    );
+
+    const keepRepoDir = path.join(stateRoot, "repos", "keep-ok");
+    fs.mkdirSync(keepRepoDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(keepRepoDir, "repo-map.txt"),
+      `# Repo Map (${normalizedLocalPath(keepRoot)})\nfiles=1\n`,
+      "utf8"
+    );
+
+    fs.mkdirSync(path.join(stateRoot, "sessions"), { recursive: true });
+    fs.writeFileSync(
+      path.join(stateRoot, "sessions", "sb-session.json"),
+      JSON.stringify({ sessionId: "sb-session", cwd: sbSub, messages: [] }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(stateRoot, "sessions", "keep-session.json"),
+      JSON.stringify({ sessionId: "keep-session", cwd: keepRoot, messages: [] }),
+      "utf8"
+    );
+
+    // Baseline: both projects aggregate
+    const before = aggregatePluginStats(stateRoot, {
+      range: "all",
+      nowMs: now,
+      antigravityProjectsDir: projectsDir,
+    });
+    assert.equal(before.summary.runs, 5);
+    assert.equal(before.byProject.length, 2);
+
+    // Simulate deleting StupidBrain from Antigravity
+    fs.rmSync(path.join(projectsDir, "sb.json"));
+
+    const after = aggregatePluginStats(stateRoot, {
+      range: "all",
+      nowMs: now,
+      antigravityProjectsDir: projectsDir,
+    });
+
+    const mainLines = fs
+      .readFileSync(ledgerPath, "utf8")
+      .split(/\r?\n/)
+      .filter(Boolean);
+    const archiveLines = fs
+      .readFileSync(archivePath, "utf8")
+      .split(/\r?\n/)
+      .filter(Boolean);
+    assert.equal(mainLines.length, 1);
+    assert.equal(archiveLines.length, 1);
+    assert.equal(fs.readFileSync(ledgerPath, "utf8").includes("StupidBrain"), false);
+    assert.equal(fs.readFileSync(ledgerPath, "utf8").includes("sb-model"), false);
+    assert.equal(fs.readFileSync(archivePath, "utf8").includes("sb-model"), false);
+
+    assert.equal(after.summary.runs, 2);
+    assert.equal(after.summary.totalTokens, 800);
+    approx(after.summary.costUsd, 0.08);
+    assert.equal(after.byModel.some((m) => m.model === "sb-model"), false);
+    assert.equal(after.byModel.some((m) => m.model === "keep-model"), true);
+    assert.equal(after.byProject.length, 1);
+    assert.equal(after.byProject[0].project, "KeepMe");
+    assert.equal(after.byProject[0].runs, 2);
+    assert.equal(after.recent.length, 2);
+    assert.equal(after.recent.some((r) => r.project === "StupidBrain"), false);
+
+    assert.equal(fs.existsSync(sbRepoDir), false);
+    assert.equal(fs.existsSync(sbMapDir), false);
+    assert.equal(fs.existsSync(sbLockedDir), true);
+    assert.equal(fs.existsSync(keepRepoDir), true);
+    assert.equal(fs.existsSync(path.join(stateRoot, "sessions", "sb-session.json")), false);
+    assert.equal(
+      fs.existsSync(path.join(stateRoot, "sessions", "keep-session.json")),
+      true
+    );
+
+    // Cached: no project/ledger change means the next sync is skipped
+    const secondSync = syncLedgerWithAntigravityProjects(
+      stateRoot,
+      loadAntigravityProjects(projectsDir)
+    );
+    assert.equal(secondSync.skipped, true);
+    assert.equal(secondSync.removed, 0);
+  } finally {
+    rmDir(tmp);
     rmDir(stateRoot);
   }
 });

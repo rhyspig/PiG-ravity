@@ -156,6 +156,7 @@ for srv_file in \
   credentials.mjs \
   config.mjs \
   scope-guard.mjs \
+  projects.mjs \
   repo-map.mjs \
   worker.mjs \
   stats.mjs \
