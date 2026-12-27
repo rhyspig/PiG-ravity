@@ -545,9 +545,13 @@ function renderChrome() {
   const active = state.activeStatus || {};
   const modelEl = $("active-model");
   if (modelEl) {
-    modelEl.textContent = active.configured
+    const label = active.configured
       ? `${active.provider}/${active.model || "—"}`
       : "—";
+    const modelText = modelEl.querySelector(".model-chip-text");
+    if (modelText) modelText.textContent = label;
+    else modelEl.textContent = label;
+    modelEl.title = label;
   }
   const statusEl = $("status-pill");
   if (statusEl) {
@@ -711,15 +715,17 @@ function statsHtml() {
           const dot =
             rec.status === "0" ? "ok" : rec.status === "MAX_STEPS_REACHED" ? "warn" : "err";
           const steps = num(rec.steps) > 0 ? String(Math.round(num(rec.steps))) : "—";
+          const projectLabel = rec.project || "—";
+          const modelLabel = rec.model || "—";
           return `<tr>
-            <td class="cell-dot"><i class="dot dot-${dot}"></i></td>
-            <td>${esc(fmtTime(rec.ts))}</td>
-            <td class="cell-strong">${esc(rec.project || "—")}</td>
-            <td class="cell-model">${esc(rec.model || "—")}</td>
-            <td class="num">${esc(steps)}</td>
-            <td class="num">${esc(fmtDur(rec.elapsedMs))}</td>
-            <td class="num">${esc(fmtNum(rec.totalTokens))}</td>
-            <td class="num">${esc(fmtUsd(rec.costUsd))}</td>
+            <td class="col-dot cell-dot"><i class="dot dot-${dot}"></i></td>
+            <td class="col-time">${esc(fmtTime(rec.ts))}</td>
+            <td class="col-proj cell-strong" title="${esc(projectLabel)}">${esc(projectLabel)}</td>
+            <td class="col-model cell-model" title="${esc(modelLabel)}">${esc(modelLabel)}</td>
+            <td class="col-steps num">${esc(steps)}</td>
+            <td class="col-dur num">${esc(fmtDur(rec.elapsedMs))}</td>
+            <td class="col-tok num">${esc(fmtNum(rec.totalTokens))}</td>
+            <td class="col-cost num">${esc(fmtUsd(rec.costUsd))}</td>
           </tr>`;
         })
         .join("")
@@ -754,14 +760,14 @@ function statsHtml() {
         <table class="tbl">
           <thead>
             <tr>
-              <th class="cell-dot"></th>
-              <th>时间</th>
-              <th>项目</th>
-              <th>模型</th>
-              <th class="num">步数</th>
-              <th class="num">耗时</th>
-              <th class="num">Token</th>
-              <th class="num">费用</th>
+              <th class="col-dot cell-dot"></th>
+              <th class="col-time">时间</th>
+              <th class="col-proj">项目</th>
+              <th class="col-model">模型</th>
+              <th class="col-steps num">步数</th>
+              <th class="col-dur num">耗时</th>
+              <th class="col-tok num">Token</th>
+              <th class="col-cost num">费用</th>
             </tr>
           </thead>
           <tbody>${recentHtml}</tbody>
@@ -874,10 +880,10 @@ function modelListHtml(entry) {
       const tags = [];
       if (m.reasoning) tags.push(`<span class="tag-icon" aria-hidden="true">${ICON.zap}</span>`);
       const ctx = fmtCtx(m.contextWindow);
-      if (ctx) tags.push(`<span class="tag">${esc(ctx)}</span>`);
+      if (ctx) tags.push(`<span class="tag tag-ctx">${esc(ctx)}</span>`);
       const price = fmtPrice(m.cost);
-      if (price) tags.push(`<span class="tag">${esc(price)}</span>`);
-      return `<button type="button" class="model-row${active ? " active" : ""}" data-action="pick-model" data-provider="${esc(entry.id)}" data-model="${esc(m.id)}">
+      if (price) tags.push(`<span class="tag tag-price">${esc(price)}</span>`);
+      return `<button type="button" class="model-row${active ? " active" : ""}" title="${esc(m.id)}" data-action="pick-model" data-provider="${esc(entry.id)}" data-model="${esc(m.id)}">
         <i class="dot ${active ? "dot-ok" : "dot-off"}"></i>
         <span class="model-id">${esc(m.id)}</span>
         <span class="model-tags">${tags.join("")}</span>
