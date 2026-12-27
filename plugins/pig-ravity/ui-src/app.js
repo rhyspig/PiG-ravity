@@ -46,6 +46,8 @@ const ICON = {
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>',
   zap:
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></svg>',
+  check:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.2 4.2L19 7"/></svg>',
 };
 
 const state = {
@@ -54,6 +56,10 @@ const state = {
   stats: null,
   config: null,
   activeStatus: null,
+  updateStatus: null,
+  updateBarOpen: false,
+  checkingUpdate: false,
+  activeRuns: [],
   providers: null,
   selectedProviderId: null,
   providerFilter: "all",
@@ -69,13 +75,20 @@ const state = {
   testStates: {},
   toast: null,
   busyRefresh: false,
+  applyingUpdate: false,
+  chartHover: null,
 };
 
 let toastTimer = null;
 let statsSeq = 0;
 let statsLoading = false;
 let autoTimer = null;
+let runsTimer = null;
+let runsPollAt = 0;
 let catalogLoading = false;
+let chartObserver = null;
+let chartGeom = null;
+let chartWidth = 0;
 
 const $ = (id) => document.getElementById(id);
 
@@ -164,6 +177,119 @@ function shortProvider(provider) {
   if (!raw) return "—";
   const seg = raw.split(/[-_.]/)[0] || raw;
   return seg.length > 10 ? seg.slice(0, 10) : seg;
+}
+
+function stripV(v) {
+  return String(v ?? "").trim().replace(/^v/i, "");
+}
+
+function hashHue(text) {
+  const raw = String(text || "");
+  let h = 0;
+  for (let i = 0; i < raw.length; i += 1) h = (h * 31 + raw.charCodeAt(i)) >>> 0;
+  return h % 360;
+}
+
+function initialsOf(label) {
+  const raw = String(label || "").trim();
+  if (!raw) return "—";
+  const parts = raw
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .split(/[^A-Za-z0-9\u4e00-\u9fa5]+/)
+    .filter(Boolean);
+  if (parts.length >= 2) {
+    const a = Array.from(parts[0])[0] || "";
+    const b = Array.from(parts[1])[0] || "";
+    return (a + b).toUpperCase();
+  }
+  const chars = Array.from(parts[0] || raw);
+  if (chars.length >= 2) return (chars[0] + chars[1]).toUpperCase();
+  return String(chars[0] || "—").toUpperCase();
+}
+
+function avatarHtml(label, className) {
+  const hue = hashHue(label);
+  return `<span class="avatar${className ? ` ${className}` : ""}" style="--bh:${hue}" title="${esc(label)}">${esc(initialsOf(label))}</span>`;
+}
+
+function updateBadgeLabel(u) {
+  const cur = stripV(u?.currentVersion);
+  const lat = stripV(u?.latestVersion);
+  if (lat && lat !== cur) return `v${lat} ↑`;
+  return "新提交 ↑";
+}
+
+function shortErr(msg) {
+  const s = String(msg || "").replace(/\s+/g, " ").trim();
+  if (!s) return "失败";
+  return s.length > 18 ? `${s.slice(0, 18)}…` : s;
+}
+
+function updateBarHtml(u) {
+  const curV = stripV(u?.currentVersion);
+  const latV = stripV(u?.latestVersion);
+  const curC = String(u?.currentCommit || "").slice(0, 7);
+  const latC = String(u?.latestCommit || "").slice(0, 7);
+  const cur = curV ? `v${curV}` : curC || "—";
+  const lat = latV ? `v${latV}` : latC || "—";
+  let range = `${cur} -> ${lat}`;
+  if (curV && latV && curV === latV && (curC || latC)) {
+    range = `${cur} (${curC || "—"}) -> ${lat} (${latC || "—"})`;
+  }
+  const applying = state.applyingUpdate;
+  return `<div class="update-bar-inner">
+    <span class="update-range">${esc(range)}</span>
+    <div class="update-actions">
+      <button type="button" class="btn btn-primary sm" data-action="apply-update"${applying ? " disabled" : ""}>${applying ? "更新中…" : "立即更新"}</button>
+      <button type="button" class="btn btn-ghost sm" data-action="update-open-repo"${u?.releaseUrl ? "" : " disabled"}>打开仓库</button>
+      <button type="button" class="btn btn-ghost sm" data-action="update-copy-cmd">复制命令</button>
+      <button type="button" class="btn btn-ghost sm" data-action="update-close-bar">关闭</button>
+    </div>
+  </div>`;
+}
+
+async function applyUpdateNow() {
+  if (state.applyingUpdate) return;
+  state.applyingUpdate = true;
+  renderChrome();
+  try {
+    const data = await callTool("pig_ui_get_state", {
+      range: state.range,
+      includeCatalog: false,
+      applyUpdate: true,
+    });
+    const result = data?.updateApplyResult || {};
+    applyStatePayload(data);
+    if (result.ok) {
+      state.updateBarOpen = false;
+      renderChrome();
+      setToast("已更新", "ok");
+      await refreshStats(state.range, { silent: true });
+    } else if (result.skipped === "dev_repo") {
+      setToast("源码仓库跳过", "warn");
+    } else if (result.skipped === "locked") {
+      setToast("更新进行中", "warn");
+    } else {
+      setToast(shortErr(result.error), "err");
+    }
+  } catch (err) {
+    setToast(shortErr(err?.message), "err");
+  } finally {
+    state.applyingUpdate = false;
+    renderChrome();
+  }
+}
+
+function runElapsedSec(startedAtMs) {
+  const start = num(startedAtMs);
+  if (start <= 0) return 0;
+  return Math.max(0, Math.floor((Date.now() - start) / 1000));
+}
+
+function fmtElapsedSec(sec) {
+  const s = Math.max(0, Math.floor(num(sec)));
+  if (s < 60) return `${s}s`;
+  return `${Math.floor(s / 60)}m${pad2(s % 60)}s`;
 }
 
 function hasOwn(obj, key) {
@@ -263,6 +389,10 @@ function applyStatePayload(payload) {
     state.shareableModelConfig = payload.shareableModelConfig;
   }
   if (Array.isArray(payload.providers)) state.providers = payload.providers;
+  if (hasOwn(payload, "updateStatus") && payload.updateStatus !== undefined) {
+    state.updateStatus = payload.updateStatus || null;
+  }
+  if (Array.isArray(payload.activeRuns)) state.activeRuns = payload.activeRuns;
   syncSelection();
   deriveActiveStatus();
 }
@@ -292,6 +422,10 @@ function applyDashboard(payload) {
   }
   if (payload.config) state.config = payload.config;
   if (payload.activeProviderStatus) state.activeStatus = payload.activeProviderStatus;
+  if (hasOwn(payload, "updateStatus") && payload.updateStatus !== undefined) {
+    state.updateStatus = payload.updateStatus || null;
+  }
+  if (Array.isArray(payload.activeRuns)) state.activeRuns = payload.activeRuns;
   syncSelection();
   deriveActiveStatus();
   renderAll();
@@ -354,6 +488,75 @@ async function refreshAll() {
     state.busyRefresh = false;
     renderChrome();
   }
+}
+
+async function checkUpdateManual() {
+  if (state.checkingUpdate) return;
+  state.checkingUpdate = true;
+  renderChrome();
+  try {
+    const data = await callTool("pig_ui_get_state", {
+      range: state.range,
+      includeCatalog: false,
+      forceUpdateCheck: true,
+    });
+    applyStatePayload(data);
+    if (state.updateStatus?.hasUpdate) {
+      state.updateBarOpen = true;
+      renderChrome();
+    } else {
+      setToast("已是最新", "ok");
+    }
+  } catch {
+    setToast("失败", "err");
+  } finally {
+    state.checkingUpdate = false;
+    renderChrome();
+  }
+}
+
+async function openUpdateRepo() {
+  const url = state.updateStatus?.releaseUrl;
+  if (!url) return;
+  try {
+    const res = await app.openLink({ url });
+    if (res?.isError) throw new Error("openLink failed");
+  } catch {
+    try {
+      window.open(url, "_blank", "noopener,noreferrer");
+    } catch {
+      setToast("失败", "err");
+    }
+  }
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand("copy");
+    } catch {
+      ok = false;
+    }
+    ta.remove();
+    return ok;
+  }
+}
+
+async function copyUpdateCommand() {
+  const cmd = String(state.updateStatus?.updateCommand || "").trim();
+  if (!cmd) return;
+  const ok = await copyText(cmd);
+  setToast(ok ? "已复制" : "失败", ok ? "ok" : "err");
 }
 
 async function saveConfigPatch(patch) {
@@ -534,21 +737,78 @@ async function pickModel(provider, model) {
   }
 }
 
-function applyLimits() {
-  const patch = { maxStepsByEffort: {}, timeoutSecByEffort: {} };
-  for (const t of TIERS) {
-    const sEl = document.querySelector(`[data-limit-steps="${t.key}"]`);
-    const tEl = document.querySelector(`[data-limit-time="${t.key}"]`);
-    const s = parseInt(sEl?.value ?? "", 10);
-    const to = parseInt(tEl?.value ?? "", 10);
-    patch.maxStepsByEffort[t.key] = Number.isFinite(s)
-      ? s
-      : num(state.config?.maxStepsByEffort?.[t.key] ?? DEFAULT_STEPS[t.key]);
-    patch.timeoutSecByEffort[t.key] = Number.isFinite(to)
-      ? to
-      : num(state.config?.timeoutSecByEffort?.[t.key] ?? DEFAULT_TIMEOUT[t.key]);
+async function saveLimitInput(el) {
+  if (!el) return;
+  const tierSteps = el.dataset.limitSteps;
+  const tierTime = el.dataset.limitTime;
+  if (tierSteps) {
+    const steps = state.config?.maxStepsByEffort || {};
+    const cur = Math.round(num(steps[tierSteps] ?? DEFAULT_STEPS[tierSteps]));
+    const parsed = parseInt(el.value, 10);
+    const val = Number.isFinite(parsed) ? Math.min(100, Math.max(1, parsed)) : cur;
+    el.value = String(val);
+    if (val === cur) return;
+    await saveConfigPatch({ maxStepsByEffort: { ...steps, [tierSteps]: val } });
+    return;
   }
-  saveConfigPatch(patch);
+  if (tierTime) {
+    const timeouts = state.config?.timeoutSecByEffort || {};
+    const cur = Math.round(num(timeouts[tierTime] ?? DEFAULT_TIMEOUT[tierTime]));
+    const parsed = parseInt(el.value, 10);
+    const val = Number.isFinite(parsed) ? Math.min(3600, Math.max(10, parsed)) : cur;
+    el.value = String(val);
+    if (val === cur) return;
+    await saveConfigPatch({ timeoutSecByEffort: { ...timeouts, [tierTime]: val } });
+  }
+}
+
+function renderRunsBar() {
+  const bar = $("runs-bar");
+  if (!bar) return;
+  const runs = Array.isArray(state.activeRuns) ? state.activeRuns : [];
+  if (!runs.length) {
+    bar.classList.remove("has-runs");
+    bar.innerHTML = "";
+    return;
+  }
+  const rows = runs
+    .map((run) => {
+      const steps = Math.round(num(run?.steps));
+      const maxSteps = Math.round(num(run?.maxSteps));
+      const stepText = maxSteps > 0 ? `第 ${steps}/${maxSteps} 步` : `第 ${steps} 步`;
+      const summary = String(run?.summary || "").trim();
+      const project = String(run?.project || "").trim();
+      const action = String(run?.currentAction || "").trim();
+      const start = num(run?.startedAtMs);
+      return `<div class="run-pill">
+        <i class="dot dot-live"></i>
+        <span class="run-state">执行中</span>
+        ${summary ? `<span class="run-summary" title="${esc(summary)}">${esc(summary)}</span>` : ""}
+        ${project ? `<span class="run-project">${esc(project)}</span>` : ""}
+        <span class="run-steps">${esc(stepText)}</span>
+        ${action ? `<span class="run-action" title="${esc(action)}">${esc(action)}</span>` : ""}
+        <span class="run-elapsed" data-run-start="${esc(String(start))}">${esc(fmtElapsedSec(runElapsedSec(start)))}</span>
+      </div>`;
+    })
+    .join("");
+  bar.innerHTML = `<div class="runs-inner">${rows}</div>`;
+  bar.classList.add("has-runs");
+}
+
+function tickRuns() {
+  document.querySelectorAll(".run-elapsed").forEach((el) => {
+    const start = num(el.dataset.runStart);
+    if (start > 0) el.textContent = fmtElapsedSec(runElapsedSec(start));
+  });
+  if (
+    state.activeRuns.length > 0 &&
+    document.visibilityState === "visible" &&
+    !statsLoading &&
+    Date.now() - runsPollAt >= 2500
+  ) {
+    runsPollAt = Date.now();
+    refreshStats(state.range, { silent: true });
+  }
 }
 
 function renderChrome() {
@@ -562,6 +822,10 @@ function renderChrome() {
     if (modelText) modelText.textContent = label;
     else modelEl.textContent = label;
     modelEl.title = label;
+  }
+  const modelDot = $("active-model-dot");
+  if (modelDot) {
+    modelDot.className = `dot ${active.configured && active.available ? "dot-ok" : "dot-off"}`;
   }
   const statusEl = $("status-pill");
   if (statusEl) {
@@ -577,6 +841,9 @@ function renderChrome() {
             : state.toast.kind === "ok"
               ? "ok"
               : "off";
+    } else if (state.updateStatus?.autoUpdated === true) {
+      dot = "ok";
+      text = "已自动更新";
     } else if (!active.configured) {
       dot = "off";
       text = "未选";
@@ -599,13 +866,40 @@ function renderChrome() {
     refreshBtn.disabled = state.busyRefresh;
     refreshBtn.classList.toggle("is-spinning", state.busyRefresh);
   }
+  const checkBtn = $("btn-check-update");
+  if (checkBtn) {
+    checkBtn.disabled = state.checkingUpdate;
+    checkBtn.classList.toggle("is-spinning", state.checkingUpdate);
+  }
+  const update = state.updateStatus;
+  const badge = $("update-badge");
+  if (badge) {
+    if (update && update.hasUpdate) {
+      badge.hidden = false;
+      badge.textContent = updateBadgeLabel(update);
+      badge.classList.toggle("open", Boolean(state.updateBarOpen));
+    } else {
+      badge.hidden = true;
+      badge.textContent = "";
+      badge.classList.remove("open");
+    }
+  }
+  const updateBar = $("update-bar");
+  if (updateBar) {
+    const show = Boolean(update && update.hasUpdate && state.updateBarOpen);
+    updateBar.classList.toggle("open", show);
+    updateBar.innerHTML = show ? updateBarHtml(update) : "";
+  }
+  renderRunsBar();
 }
 
 function renderMain() {
   const main = $("app-main");
   if (!main) return;
-  state.hoverIdx = null;
+  disposeChart();
+  state.chartHover = null;
   main.innerHTML = state.tab === "config" ? configHtml() : statsHtml();
+  if (state.tab === "stats") mountChart();
 }
 
 function rerenderConfig() {
@@ -634,9 +928,11 @@ function statsHtml() {
   const byModel = Array.isArray(stats.byModel) ? stats.byModel : [];
   const byProject = Array.isArray(stats.byProject) ? stats.byProject : [];
   const recent = Array.isArray(stats.recent) ? stats.recent : [];
+  const runs = num(summary.runs);
   const successRate = num(summary.successRate);
-  const rateCls = successRate >= 95 ? "ok" : successRate >= 85 ? "warn" : summary.runs > 0 ? "err" : "";
+  const rateCls = successRate >= 95 ? "ok" : successRate >= 85 ? "warn" : runs > 0 ? "err" : "";
   const avgSteps = num(summary.avgSteps);
+  const avgCost = runs > 0 ? num(summary.costUsd) / runs : 0;
 
   const rangeSeg = `<div class="seg">${RANGES.map(
     (r) =>
@@ -645,32 +941,27 @@ function statsHtml() {
 
   const kpis = `
     <div class="kpi-grid">
-      <div class="kpi">
-        <div class="kpi-top"><span class="kpi-label">Token</span></div>
+      <div class="kpi kpi-token">
+        <div class="kpi-top"><span class="kpi-label">Token</span><span class="kpi-badge">IN/OUT</span></div>
         <div class="kpi-val">${esc(fmtNum(summary.totalTokens))}</div>
         <div class="kpi-foot">IN ${esc(fmtNum(summary.inputTokens))} · OUT ${esc(fmtNum(summary.outputTokens))}</div>
       </div>
-      <div class="kpi">
-        <div class="kpi-top">
-          <span class="kpi-label">调用</span>
-          <span class="pill sm${rateCls ? ` ${rateCls}` : ""}">${esc(fmtRate(successRate))}%</span>
-        </div>
+      <div class="kpi kpi-runs">
+        <div class="kpi-top"><span class="kpi-label">调用</span><span class="kpi-badge${rateCls ? ` ${rateCls}` : ""}">${esc(fmtRate(successRate))}%</span></div>
         <div class="kpi-val">${esc(fmtNum(summary.runs))}</div>
-        <div class="kpi-foot"></div>
+        <div class="kpi-foot">成功率 ${esc(fmtRate(successRate))}%</div>
       </div>
-      <div class="kpi">
-        <div class="kpi-top"><span class="kpi-label">费用</span></div>
+      <div class="kpi kpi-cost">
+        <div class="kpi-top"><span class="kpi-label">费用</span><span class="kpi-badge">USD</span></div>
         <div class="kpi-val">${esc(fmtUsd(summary.costUsd))}</div>
-        <div class="kpi-foot"></div>
+        <div class="kpi-foot">${runs > 0 ? `次均 ${esc(fmtUsd(avgCost))}` : "—"}</div>
       </div>
-      <div class="kpi">
-        <div class="kpi-top"><span class="kpi-label">耗时</span></div>
+      <div class="kpi kpi-dur">
+        <div class="kpi-top"><span class="kpi-label">耗时</span><span class="kpi-badge">AVG</span></div>
         <div class="kpi-val">${esc(fmtAvgSec(summary.avgElapsedMs))}</div>
         <div class="kpi-foot">步均 ${esc(avgSteps > 0 ? trimFixed(avgSteps, 1) : "—")}</div>
       </div>
     </div>`;
-
-  const chart = buildChart(series);
 
   const modelRows = byModel.slice(0, 8);
   const maxModel = Math.max(1, ...modelRows.map((m) => num(m.totalTokens)));
@@ -679,18 +970,19 @@ function statsHtml() {
         .map((m) => {
           const total = num(m.totalTokens);
           const pct = total > 0 ? Math.max(2, Math.min(100, Math.round((total / maxModel) * 100))) : 0;
-          return `<div class="dist-row">
+          const prov = String(m.provider || "—");
+          return `<div class="dist-row" style="--bh:${hashHue(prov)}">
             <div class="dist-top">
               <div class="dist-name">
-                <span class="tag-prov">${esc(shortProvider(m.provider))}</span>
-                <span class="name-ellipsis">${esc(m.model || "—")}</span>
+                ${avatarHtml(prov)}
+                <span class="name-ellipsis" title="${esc(m.model || "")}">${esc(m.model || "—")}</span>
               </div>
               <div class="dist-val">
                 <span class="dist-tokens">${esc(fmtNum(total))}</span>
                 <span class="dist-cost">${esc(fmtUsd(m.costUsd))}</span>
               </div>
             </div>
-            <div class="bar-track"><div class="bar-fill model" style="width:${pct}%"></div></div>
+            <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
           </div>`;
         })
         .join("")}</div>`
@@ -704,15 +996,18 @@ function statsHtml() {
           const total = num(p.totalTokens);
           const pct = total > 0 ? Math.max(2, Math.min(100, Math.round((total / maxProject) * 100))) : 0;
           const label = p.project || (p.cwd ? String(p.cwd).split(/[\\/]/).filter(Boolean).pop() : "") || "—";
-          return `<div class="dist-row">
+          return `<div class="dist-row" style="--bh:${hashHue(label)}">
             <div class="dist-top">
               <div class="dist-name">
-                <span class="name-ellipsis">${esc(label)}</span>
-                <span class="pill sm">${esc(fmtNum(p.runs))}</span>
+                ${avatarHtml(label)}
+                <span class="name-ellipsis" title="${esc(label)}">${esc(label)}</span>
               </div>
-              <div class="dist-val"><span class="dist-tokens">${esc(fmtNum(total))}</span></div>
+              <div class="dist-val">
+                <span class="dist-tokens">${esc(fmtNum(total))}</span>
+                <span class="dist-cost">${esc(fmtUsd(p.costUsd))}</span>
+              </div>
             </div>
-            <div class="bar-track"><div class="bar-fill alt" style="width:${pct}%"></div></div>
+            <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
           </div>`;
         })
         .join("")}</div>`
@@ -722,13 +1017,14 @@ function statsHtml() {
   const recentHtml = recentRows.length
     ? recentRows
         .map((rec) => {
-          const dot =
-            rec.status === "0" ? "ok" : rec.status === "MAX_STEPS_REACHED" ? "warn" : "err";
+          const status = String(rec.status);
+          const stCls = status === "0" ? "ok" : status === "MAX_STEPS_REACHED" ? "warn" : "err";
+          const stLabel = stCls === "ok" ? "成功" : stCls === "warn" ? "超步" : "异常";
           const steps = num(rec.steps) > 0 ? String(Math.round(num(rec.steps))) : "—";
           const projectLabel = rec.project || "—";
           const modelLabel = rec.model || "—";
           return `<tr>
-            <td class="col-dot cell-dot"><i class="dot dot-${dot}"></i></td>
+            <td class="col-status"><span class="st-pill ${stCls}">${stLabel}</span></td>
             <td class="col-time">${esc(fmtTime(rec.ts))}</td>
             <td class="col-proj cell-strong" title="${esc(projectLabel)}">${esc(projectLabel)}</td>
             <td class="col-model cell-model" title="${esc(modelLabel)}">${esc(modelLabel)}</td>
@@ -741,18 +1037,29 @@ function statsHtml() {
         .join("")
     : `<tr><td colspan="8" class="empty-dash">—</td></tr>`;
 
+  const xLabels = series.length
+    ? `<div class="chart-x"><span>${esc(series[0].label)}</span><span>${esc(series[Math.floor((series.length - 1) / 2)]?.label ?? "")}</span><span>${esc(series[series.length - 1].label)}</span></div>`
+    : "";
+
   return `<div class="view">
     <div class="stats-bar">
-      <span class="badge"><i class="dot dot-live"></i>5h · ${esc(fmtNum(h5.totalTokens))}</span>
+      <span class="live-pill"><i class="dot dot-live"></i>5h · ${esc(fmtNum(h5.totalTokens))}</span>
       ${rangeSeg}
     </div>
     ${kpis}
     <section class="card">
       <div class="card-head">
         <span class="card-title">趋势</span>
-        <span id="chart-metric" class="chart-metric">—</span>
+        <div class="chart-legend">
+          <span class="lg"><i class="lg-dot lg-in"></i>输入</span>
+          <span class="lg"><i class="lg-dot lg-out"></i>输出</span>
+        </div>
       </div>
-      ${chart}
+      <div class="chart-wrap">
+        <div id="chart-host" class="chart-host"></div>
+        <div id="chart-tip" class="chart-tip"></div>
+        ${xLabels}
+      </div>
     </section>
     <div class="dist-grid">
       <section class="card">
@@ -770,7 +1077,7 @@ function statsHtml() {
         <table class="tbl">
           <thead>
             <tr>
-              <th class="col-dot cell-dot"></th>
+              <th class="col-status">状态</th>
               <th class="col-time">时间</th>
               <th class="col-proj">项目</th>
               <th class="col-model">模型</th>
@@ -787,62 +1094,145 @@ function statsHtml() {
   </div>`;
 }
 
-function buildChart(series) {
-  const list = Array.isArray(series) ? series : [];
-  const W = 1000;
-  const H = 140;
-  const TOP = 10;
-  const BOTTOM = 130;
-  const PLOT = BOTTOM - TOP;
+function disposeChart() {
+  if (chartObserver) {
+    chartObserver.disconnect();
+    chartObserver = null;
+  }
+  chartGeom = null;
+  chartWidth = 0;
+}
+
+function fmtAxis(v) {
+  const n = num(v);
+  if (n === 0) return "0";
+  return Math.abs(n) < 10 ? trimFixed(n, 1) : fmtNum(n);
+}
+
+function roundedTopPath(x, y, w, h, r) {
+  const rr = Math.max(0, Math.min(r, w / 2, h));
+  const right = x + w;
+  const bottom = y + h;
+  return `M${x.toFixed(2)} ${bottom.toFixed(2)} L${x.toFixed(2)} ${(y + rr).toFixed(2)} Q${x.toFixed(2)} ${y.toFixed(2)} ${(x + rr).toFixed(2)} ${y.toFixed(2)} L${(right - rr).toFixed(2)} ${y.toFixed(2)} Q${right.toFixed(2)} ${y.toFixed(2)} ${right.toFixed(2)} ${(y + rr).toFixed(2)} L${right.toFixed(2)} ${bottom.toFixed(2)} Z`;
+}
+
+function buildChartSvg(list, width) {
+  const W = Math.max(240, Math.round(width || 800));
+  const H = 180;
+  const M = { left: 46, right: 10, top: 16, bottom: 12 };
+  const plotW = Math.max(20, W - M.left - M.right);
+  const plotH = H - M.top - M.bottom;
+  const base = M.top + plotH;
   const max = Math.max(
     1,
     ...list.map((s) => Math.max(num(s.totalTokens), num(s.inputTokens) + num(s.outputTokens)))
   );
-  const n = list.length || 1;
-  const slot = W / n;
-  const barW = Math.max(2, Math.min(44, slot * 0.62));
-  const grid = [TOP, TOP + PLOT / 2, BOTTOM]
+  const n = Math.max(1, list.length);
+  const slot = plotW / n;
+  const barW = Math.max(3, Math.min(26, slot * 0.6));
+  const ticks = [
+    { y: M.top, label: fmtAxis(max) },
+    { y: M.top + plotH / 2, label: fmtAxis(max / 2) },
+    { y: base, label: "0" },
+  ];
+  const gridSvg = ticks
     .map(
-      (y) =>
-        `<line class="grid-line" x1="0" y1="${y}" x2="${W}" y2="${y}" vector-effect="non-scaling-stroke"/>`
+      (t) =>
+        `<line class="grid-line" x1="${M.left}" y1="${t.y.toFixed(2)}" x2="${(W - M.right).toFixed(2)}" y2="${t.y.toFixed(2)}"/><text x="${M.left - 8}" y="${t.y.toFixed(2)}" text-anchor="end" dominant-baseline="middle">${esc(t.label)}</text>`
     )
     .join("");
+  const buckets = [];
   const bars = list
     .map((s, i) => {
       const inT = num(s.inputTokens);
       const outT = num(s.outputTokens);
       const total = num(s.totalTokens) || inT + outT;
-      if (total <= 0) {
-        return `<g class="bar-g" data-bucket="${i}"><rect class="bar-hit" x="${(i * slot).toFixed(2)}" y="0" width="${slot.toFixed(2)}" height="${H}" fill="transparent"/></g>`;
+      const cx = M.left + slot * (i + 0.5);
+      const x = cx - barW / 2;
+      let top = base;
+      let marks = "";
+      if (total > 0) {
+        const h = Math.max(2, (total / max) * plotH);
+        top = base - h;
+        const denom = inT + outT || 1;
+        const outH = h * (outT / denom);
+        const inH = h - outH;
+        const r = Math.min(4, barW / 2, h);
+        if (outH > 0.005) {
+          marks += `<path class="bar-out" d="${roundedTopPath(x, top, barW, outH, r)}"/>`;
+        }
+        if (inH > 0.005) {
+          if (outH > 0.005) {
+            marks += `<rect class="bar-in" x="${x.toFixed(2)}" y="${(top + outH).toFixed(2)}" width="${barW.toFixed(2)}" height="${inH.toFixed(2)}"/>`;
+          } else {
+            marks += `<path class="bar-in" d="${roundedTopPath(x, top, barW, inH, r)}"/>`;
+          }
+        }
       }
-      const h = Math.max(2, (total / max) * PLOT);
-      const inH = Math.max(0, h * (inT / (inT + outT || 1)));
-      const outH = Math.max(0, h - inH);
-      const x = i * slot + (slot - barW) / 2;
-      const y = BOTTOM - h;
-      const inY = BOTTOM - inH;
-      const r = Math.min(barW / 2, 3);
-      const inRect =
-        inH > 0
-          ? `<rect class="bar-in" x="${x.toFixed(2)}" y="${inY.toFixed(2)}" width="${barW.toFixed(2)}" height="${inH.toFixed(2)}" rx="${Math.min(r, inH / 2).toFixed(2)}"/>`
-          : "";
-      const outRect =
-        outH > 0
-          ? `<rect class="bar-out" x="${x.toFixed(2)}" y="${y.toFixed(2)}" width="${barW.toFixed(2)}" height="${outH.toFixed(2)}" rx="${Math.min(r, outH / 2).toFixed(2)}"/>`
-          : "";
-      return `<g class="bar-g" data-bucket="${i}"><rect class="bar-hit" x="${(i * slot).toFixed(2)}" y="0" width="${slot.toFixed(2)}" height="${H}" fill="transparent"/>${inRect}${outRect}</g>`;
+      buckets.push({ cx, top, total });
+      return `<g class="bar-g" data-bucket="${i}"><rect class="bar-hit" x="${(M.left + slot * i).toFixed(2)}" y="${M.top}" width="${slot.toFixed(2)}" height="${plotH}" fill="transparent"/>${marks}</g>`;
     })
     .join("");
-  const xLabels = list.length
-    ? `<div class="chart-x"><span>${esc(list[0].label)}</span><span>${esc(list[Math.floor((list.length - 1) / 2)]?.label ?? "")}</span><span>${esc(list[list.length - 1].label)}</span></div>`
-    : "";
-  return `<div class="chart-wrap">
-    <svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img">
-      ${grid}
-      ${bars}
-    </svg>
-    ${xLabels}
-  </div>`;
+  const guide = `<line id="chart-guide" class="chart-guide" x1="${M.left}" y1="${M.top}" x2="${M.left}" y2="${base}"/>`;
+  const svg = `<svg class="chart-svg" viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="趋势">${gridSvg}${guide}${bars}</svg>`;
+  return { svg, geom: { width: W, height: H, left: M.left, slot, plotW, buckets } };
+}
+
+function mountChart() {
+  disposeChart();
+  const host = $("chart-host");
+  if (!host) return;
+  const wrap = host.closest(".chart-wrap") || host.parentElement;
+  const paint = (width) => {
+    const W = Math.max(240, Math.round(width || 0));
+    if (W === chartWidth && host.firstChild) return;
+    chartWidth = W;
+    const series = Array.isArray(state.stats?.series) ? state.stats.series : [];
+    const layout = buildChartSvg(series, W);
+    host.innerHTML = layout.svg;
+    chartGeom = layout.geom;
+    if (state.chartHover && Number.isFinite(state.chartHover.idx)) {
+      setChartHover(state.chartHover.idx, state.chartHover.clientX, state.chartHover.clientY);
+    }
+  };
+  const measure = () => (wrap ? wrap.clientWidth : host.clientWidth) || 0;
+  paint(measure() || 800);
+  if (typeof ResizeObserver === "function") {
+    chartObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const w = entry.contentRect?.width || 0;
+        if (w > 0) paint(w);
+      }
+    });
+    chartObserver.observe(wrap || host);
+  }
+  host.addEventListener("mousemove", (ev) => {
+    if (!chartGeom) return;
+    const svg = host.querySelector("svg");
+    if (!svg) return;
+    const rect = svg.getBoundingClientRect();
+    if (!rect.width) return;
+    const svgX = ((ev.clientX - rect.left) / rect.width) * chartGeom.width;
+    const idx = Math.floor((svgX - chartGeom.left) / chartGeom.slot);
+    if (idx < 0 || idx >= chartGeom.buckets.length) {
+      setChartHover(null);
+      return;
+    }
+    setChartHover(idx, ev.clientX, ev.clientY);
+  });
+  host.addEventListener("mouseleave", () => setChartHover(null));
+}
+
+function provItemHtml(p, defProv) {
+  const count = p.totalModels ?? (Array.isArray(p.models) ? p.models.length : 0);
+  const label = p.name || p.id;
+  return `<button type="button" class="prov-item${state.selectedProviderId === p.id ? " sel" : ""}" data-action="select-provider" data-id="${esc(p.id)}">
+    ${avatarHtml(label)}
+    <span class="prov-name">${esc(label)}</span>
+    <i class="dot ${p.available ? "dot-ok" : "dot-off"}"></i>
+    ${p.id === defProv ? `<span class="mini-badge">默认</span>` : ""}
+    <span class="prov-count">${esc(String(num(count)))}</span>
+  </button>`;
 }
 
 function providerListHtml() {
@@ -860,17 +1250,22 @@ function providerListHtml() {
   });
   if (!filtered.length) return `<div class="dash">—</div>`;
   const defProv = state.config?.defaultProvider || "";
-  return filtered
-    .map((p) => {
-      const count = p.totalModels ?? (Array.isArray(p.models) ? p.models.length : 0);
-      return `<button type="button" class="prov-item${state.selectedProviderId === p.id ? " sel" : ""}" data-action="select-provider" data-id="${esc(p.id)}">
-        <i class="dot ${p.available ? "dot-ok" : "dot-off"}"></i>
-        <span class="prov-name">${esc(p.name || p.id)}</span>
-        ${p.id === defProv ? `<span class="mini-badge">默认</span>` : ""}
-        <span class="prov-count">${esc(String(num(count)))}</span>
-      </button>`;
-    })
-    .join("");
+  if (state.providerFilter === "all" && !q) {
+    const groups = [
+      { label: "已就绪", list: filtered.filter((p) => p.available) },
+      { label: "自定义", list: filtered.filter((p) => !p.available && isCustomProvider(p)) },
+      { label: "全部内置", list: filtered.filter((p) => !p.available && !isCustomProvider(p)) },
+    ].filter((g) => g.list.length > 0);
+    return groups
+      .map(
+        (g) =>
+          `<div class="prov-group"><span class="group-label">${g.label}</span>${g.list
+            .map((p) => provItemHtml(p, defProv))
+            .join("")}</div>`
+      )
+      .join("");
+  }
+  return filtered.map((p) => provItemHtml(p, defProv)).join("");
 }
 
 function modelListHtml(entry) {
@@ -898,13 +1293,13 @@ function modelListHtml(entry) {
     .map((m) => {
       const active = isDefProv && m.id === effDefault;
       const tags = [];
-      if (m.reasoning) tags.push(`<span class="tag-icon" aria-hidden="true">${ICON.zap}</span>`);
+      if (m.reasoning) tags.push(`<span class="tag tag-zap" aria-hidden="true">${ICON.zap}</span>`);
       const ctx = fmtCtx(m.contextWindow);
-      if (ctx) tags.push(`<span class="tag tag-ctx">${esc(ctx)}</span>`);
+      if (ctx) tags.push(`<span class="tag">${esc(ctx)}</span>`);
       const price = fmtPrice(m.cost);
       if (price) tags.push(`<span class="tag tag-price">${esc(price)}</span>`);
       return `<button type="button" class="model-row${active ? " active" : ""}" title="${esc(m.id)}" data-action="pick-model" data-provider="${esc(entry.id)}" data-model="${esc(m.id)}">
-        <i class="dot ${active ? "dot-ok" : "dot-off"}"></i>
+        <span class="model-check">${active ? ICON.check : ""}</span>
         <span class="model-id">${esc(m.id)}</span>
         <span class="model-tags">${tags.join("")}</span>
       </button>`;
@@ -938,6 +1333,7 @@ function providerDetailHtml(entry) {
   const pending = Boolean(test?.pending);
   return `<div class="prov-head">
       <div class="prov-title-wrap">
+        ${avatarHtml(entry.name || entry.id, "lg")}
         <span class="prov-title">${esc(entry.name || entry.id)}</span>
         <span class="pill pill-id">${esc(entry.id)}</span>
         ${credentialBadge(entry)}
@@ -1027,6 +1423,7 @@ function shareableProfile() {
     timeoutSecByEffort: cfg.timeoutSecByEffort || { ...DEFAULT_TIMEOUT },
     antigravityCodeEdit: cfg.antigravityCodeEdit || { mode: "ask" },
     allowUnrestricted: Boolean(cfg.allowUnrestricted),
+    autoUpdate: cfg.autoUpdate !== false,
     customProviders: cfg.customProviders || {},
   };
 }
@@ -1144,14 +1541,27 @@ function configHtml() {
   const timeouts = cfg.timeoutSecByEffort || {};
   const editMode = cfg.antigravityCodeEdit?.mode || "ask";
   const allowUnrestricted = Boolean(cfg.allowUnrestricted);
+  const autoUpdate = cfg.autoUpdate !== false;
   const customOpen = Boolean(state.customForm);
 
-  const limitsRows = TIERS.map((t) => {
-    const sVal = num(steps[t.key] ?? DEFAULT_STEPS[t.key]);
-    const tVal = num(timeouts[t.key] ?? DEFAULT_TIMEOUT[t.key]);
-    return `<span class="limits-row-label">${t.label}</span>
-      <input class="input" type="number" inputmode="numeric" min="1" max="100" data-limit-steps="${t.key}" value="${esc(String(Math.round(sVal)))}" />
-      <input class="input" type="number" inputmode="numeric" min="10" max="3600" data-limit-time="${t.key}" value="${esc(String(Math.round(tVal)))}" />`;
+  const limitsCards = TIERS.map((t) => {
+    const sVal = Math.round(num(steps[t.key] ?? DEFAULT_STEPS[t.key]));
+    const tVal = Math.round(num(timeouts[t.key] ?? DEFAULT_TIMEOUT[t.key]));
+    return `<div class="limit-card">
+      <span class="limit-title">${t.label}</span>
+      <label class="limit-field">
+        <span class="limit-input-wrap">
+          <input class="input" type="number" inputmode="numeric" min="1" max="100" data-limit-steps="${t.key}" value="${esc(String(sVal))}" />
+          <span class="limit-unit">步</span>
+        </span>
+      </label>
+      <label class="limit-field">
+        <span class="limit-input-wrap">
+          <input class="input" type="number" inputmode="numeric" min="10" max="3600" data-limit-time="${t.key}" value="${esc(String(tVal))}" />
+          <span class="limit-unit">秒</span>
+        </span>
+      </label>
+    </div>`;
   }).join("");
 
   return `<div class="view">
@@ -1206,18 +1616,10 @@ function configHtml() {
           </div>
         </div>
       </div>
-      <div class="setting-row">
-        <span class="setting-label">步数</span>
+      <div class="setting-row setting-row-block">
+        <span class="setting-label">步数与超时</span>
         <div class="setting-controls">
-          <div class="limits">
-            <span></span>
-            <span class="limits-head">步数</span>
-            <span class="limits-head">超时(s)</span>
-            ${limitsRows}
-            <div class="limits-actions">
-              <button type="button" class="btn sm" data-action="apply-limits">应用</button>
-            </div>
-          </div>
+          <div class="limits-cards">${limitsCards}</div>
         </div>
       </div>
       <div class="setting-row">
@@ -1233,31 +1635,64 @@ function configHtml() {
             <span class="switch${allowUnrestricted ? " on" : ""}"><span class="knob"></span></span>
             <span class="switch-label">允许无白名单</span>
           </button>
+          <button type="button" class="switch-row" data-action="toggle-auto-update" role="switch" aria-checked="${autoUpdate}">
+            <span class="switch${autoUpdate ? " on" : ""}"><span class="knob"></span></span>
+            <span class="switch-label">自动更新</span>
+          </button>
         </div>
       </div>
     </section>
   </div>`;
 }
 
-function setChartHover(index) {
+function setChartHover(index, clientX, clientY) {
   const prev = document.querySelector(".bar-g.hot");
   if (prev) prev.classList.remove("hot");
-  const metric = $("chart-metric");
+  const guide = $("chart-guide");
+  if (guide) guide.classList.remove("visible");
+  const tip = $("chart-tip");
   if (index === null || index === undefined) {
-    state.hoverIdx = null;
-    if (metric) metric.textContent = "—";
+    state.chartHover = null;
+    if (tip) tip.style.display = "none";
     return;
   }
   const series = Array.isArray(state.stats?.series) ? state.stats.series : [];
   const bucket = series[index];
-  if (!bucket) return;
-  state.hoverIdx = index;
+  const geomBucket = chartGeom?.buckets?.[index];
+  if (!bucket || !geomBucket) return;
+  state.chartHover = { idx: index, clientX: num(clientX), clientY: num(clientY) };
   const group = document.querySelector(`.bar-g[data-bucket="${index}"]`);
   if (group) group.classList.add("hot");
-  if (metric) {
-    const total = num(bucket.totalTokens) || num(bucket.inputTokens) + num(bucket.outputTokens);
-    metric.textContent = `${bucket.label} · ${fmtNum(total)} · ${num(bucket.runs)} · ${fmtUsd(bucket.costUsd)}`;
+  if (guide) {
+    guide.setAttribute("x1", String(geomBucket.cx));
+    guide.setAttribute("x2", String(geomBucket.cx));
+    guide.classList.add("visible");
   }
+  if (!tip) return;
+  const inT = num(bucket.inputTokens);
+  const outT = num(bucket.outputTokens);
+  const total = num(bucket.totalTokens) || inT + outT;
+  tip.innerHTML = `<div class="tt-title">${esc(bucket.label ?? "")}</div>
+    <div class="tt-row tt-total"><span>Token</span><b>${esc(fmtNum(total))}</b></div>
+    <div class="tt-row"><span>IN</span><b>${esc(fmtNum(inT))}</b></div>
+    <div class="tt-row"><span>OUT</span><b>${esc(fmtNum(outT))}</b></div>
+    <div class="tt-row"><span>次数</span><b>${esc(fmtNum(bucket.runs))}</b></div>
+    <div class="tt-row"><span>费用</span><b>${esc(fmtUsd(bucket.costUsd))}</b></div>`;
+  tip.style.display = "block";
+  const wrap = tip.offsetParent || tip.parentElement;
+  if (!wrap) return;
+  const wrapRect = wrap.getBoundingClientRect();
+  const tw = tip.offsetWidth;
+  const th = tip.offsetHeight;
+  const maxLeft = Math.max(4, wrapRect.width - tw - 4);
+  const maxTop = Math.max(4, wrapRect.height - th - 4);
+  let left = clientX - wrapRect.left + 14;
+  let top = clientY - wrapRect.top - th - 10;
+  if (top < 4) top = clientY - wrapRect.top + 16;
+  left = Math.max(4, Math.min(left, maxLeft));
+  top = Math.max(4, Math.min(top, maxTop));
+  tip.style.left = `${Math.round(left)}px`;
+  tip.style.top = `${Math.round(top)}px`;
 }
 
 function onMainClick(ev) {
@@ -1378,10 +1813,6 @@ function onMainClick(ev) {
     saveConfigPatch({ reasoningEffort: value });
     return;
   }
-  if (action === "apply-limits") {
-    applyLimits();
-    return;
-  }
   if (action === "edit-mode") {
     const mode = el.dataset.mode;
     if (!mode || mode === (state.config?.antigravityCodeEdit?.mode || "ask")) return;
@@ -1390,6 +1821,10 @@ function onMainClick(ev) {
   }
   if (action === "toggle-unrestricted") {
     saveConfigPatch({ allowUnrestricted: !state.config?.allowUnrestricted });
+    return;
+  }
+  if (action === "toggle-auto-update") {
+    saveConfigPatch({ autoUpdate: state.config?.autoUpdate === false });
     return;
   }
   if (action === "profile-export") {
@@ -1469,8 +1904,22 @@ function onChange(ev) {
     loadProfileFile(file);
     return;
   }
+  if (target?.dataset?.limitSteps || target?.dataset?.limitTime) {
+    saveLimitInput(target);
+    return;
+  }
   if (target?.dataset?.cf && state.customForm) {
     state.customForm[target.dataset.cf] = target.value;
+  }
+}
+
+function onKeydown(ev) {
+  if (ev.key !== "Enter") return;
+  const target = ev.target;
+  if (!target?.dataset) return;
+  if (target.dataset.limitSteps || target.dataset.limitTime) {
+    ev.preventDefault();
+    saveLimitInput(target);
   }
 }
 
@@ -1493,32 +1942,25 @@ function wireEvents() {
       refreshAll();
     } else if (action === "open-active") {
       onMainClick(ev);
+    } else if (action === "toggle-update-bar") {
+      state.updateBarOpen = !state.updateBarOpen;
+      renderChrome();
+    } else if (action === "check-update") {
+      checkUpdateManual();
+    } else if (action === "apply-update") {
+      applyUpdateNow();
+    } else if (action === "update-open-repo") {
+      openUpdateRepo();
+    } else if (action === "update-copy-cmd") {
+      copyUpdateCommand();
+    } else if (action === "update-close-bar") {
+      state.updateBarOpen = false;
+      renderChrome();
     }
   });
   document.addEventListener("input", onInput);
   document.addEventListener("change", onChange);
-
-  const main = $("app-main");
-  if (main) {
-    main.addEventListener("mouseover", (ev) => {
-      const g = ev.target?.closest?.("[data-bucket]");
-      if (!g) return;
-      const idx = Number(g.dataset.bucket);
-      if (Number.isFinite(idx) && idx !== state.hoverIdx) setChartHover(idx);
-    });
-    main.addEventListener("mouseout", (ev) => {
-      const g = ev.target?.closest?.("[data-bucket]");
-      if (!g) return;
-      const to = ev.relatedTarget;
-      if (to && to.closest?.("[data-bucket]") === g) return;
-      const next = to && to.closest?.("[data-bucket]");
-      if (next) {
-        setChartHover(Number(next.dataset.bucket));
-      } else {
-        setChartHover(null);
-      }
-    });
-  }
+  document.addEventListener("keydown", onKeydown);
 }
 
 function applyHostContext(ctx) {
@@ -1542,6 +1984,8 @@ function startAutoRefresh() {
       refreshStats(state.range, { silent: true });
     }
   }, 15000);
+  if (runsTimer) clearInterval(runsTimer);
+  runsTimer = setInterval(tickRuns, 1000);
 }
 
 app.ontoolinput = (input) => {

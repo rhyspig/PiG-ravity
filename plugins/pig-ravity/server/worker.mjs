@@ -47,6 +47,11 @@ export const STRICT_WORKER_SYSTEM_PROMPT = [
 
 const activeAbortHandlers = new Set();
 const activeWorkerCleanups = new Set();
+const activeWorkerRuns = new Map();
+
+export function getActiveWorkerRuns() {
+  return Array.from(activeWorkerRuns.values()).map((run) => ({ ...run }));
+}
 
 export function abortAllActiveWorkers(reason = "PROCESS_EXIT") {
   for (const fn of activeAbortHandlers) {
@@ -125,6 +130,51 @@ function extractTextFromMessage(msg) {
     .trim();
 }
 
+function deriveWorkerSummary(explicitSummary, task) {
+  if (typeof explicitSummary === "string" && explicitSummary.trim().length > 0) {
+    const cleaned = explicitSummary.replace(/\s+/g, " ").trim();
+    return cleaned.length > 24 ? cleaned.slice(0, 24) : cleaned;
+  }
+  const firstLine =
+    typeof task === "string"
+      ? (task.split(/\r?\n/).find((line) => line.trim().length > 0) || "")
+          .replace(/[`*_#>\-]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim()
+      : "";
+  if (!firstLine) return "执行任务";
+  return firstLine.length > 24 ? `${firstLine.slice(0, 24)}` : firstLine;
+}
+
+function describeToolAction(toolName, args) {
+  const rawPath =
+    args && typeof args === "object"
+      ? typeof args.path === "string"
+        ? args.path
+        : typeof args.file_path === "string"
+          ? args.file_path
+          : ""
+      : "";
+  const fileName = rawPath ? path.basename(rawPath.replaceAll("\\", "/")) : "";
+  switch (toolName) {
+    case "read":
+      return fileName ? `读取 ${fileName}` : "读取文件";
+    case "edit":
+      return fileName ? `编辑 ${fileName}` : "编辑文件";
+    case "write":
+      return fileName ? `写入 ${fileName}` : "写入文件";
+    case "grep":
+    case "find":
+    case "ls":
+      return "检索代码";
+    case "bash":
+    case "powershell":
+      return "执行命令";
+    default:
+      return typeof toolName === "string" && toolName ? `调用 ${toolName}` : "执行步骤";
+  }
+}
+
 function summarizeToolArgs(args) {
   if (!args || typeof args !== "object") return "";
   for (const key of ["path", "command", "file_path"]) {
@@ -179,6 +229,7 @@ function errorResult(text) {
 export async function runPiWorkerTask(
   {
     task,
+    summary,
     provider,
     model,
     reasoning_effort,
@@ -191,8 +242,19 @@ export async function runPiWorkerTask(
     read_only,
     allow_unrestricted,
   },
-  { extra = {}, logger, stateRoot = STATE_ROOT, deps } = {}
+  { extra = {}, logger, stateRoot = STATE_ROOT, deps, onProgress } = {}
 ) {
+  const displaySummary = deriveWorkerSummary(summary, task);
+  const emitProgress = (message) => {
+    if (typeof onProgress !== "function") return;
+    try {
+      onProgress({ step: progressStep, total: progressTotal, message });
+    } catch {
+      // progress reporting must never break the worker
+    }
+  };
+  let progressStep = 0;
+  let progressTotal = 0;
   if (typeof task !== "string" || task.trim().length === 0) {
     return errorResult("error: task must be a non-empty string");
   }
@@ -428,6 +490,7 @@ export async function runPiWorkerTask(
   let cancelPollTimer = null;
   let timeoutTimer = null;
   let triggerAbort = null;
+  let activeRunKey = null;
   let mcpSignal = null;
   let onMcpAbort = null;
 
@@ -447,6 +510,7 @@ export async function runPiWorkerTask(
     const reportLines = [
       "# PiG-ravity Worker Report",
       "",
+      `- summary: ${displaySummary}`,
       `- startedAt: ${new Date(startedAtMs).toISOString()}`,
       `- cwd: ${targetCwd}`,
       `- lockRoot: ${lockRoot}`,
@@ -514,6 +578,20 @@ export async function runPiWorkerTask(
     }
 
     let steps = 0;
+    progressTotal = maxSteps;
+    const activeRun = {
+      sessionId,
+      summary: displaySummary,
+      project: path.basename(lockRoot),
+      provider: resolvedProviderId,
+      model: resolvedModelObj.id,
+      startedAtMs,
+      steps: 0,
+      maxSteps,
+      currentAction: "准备中",
+    };
+    activeWorkerRuns.set(sessionId, activeRun);
+    activeRunKey = sessionId;
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
     let totalCacheReadTokens = 0;
@@ -594,6 +672,10 @@ export async function runPiWorkerTask(
       },
       finishTurn: async (ctx) => {
         steps += 1;
+        progressStep = steps;
+        activeRun.steps = steps;
+        activeRun.currentAction = "整理结果";
+        emitProgress(`第 ${steps}/${maxSteps} 步完成`);
         const u = ctx.message?.usage;
         if (u) {
           const cacheReadTok = Number(u.cacheRead) || 0;
@@ -644,6 +726,9 @@ export async function runPiWorkerTask(
     if (typeof agent.subscribe === "function") {
       agent.subscribe((ev) => {
         if (ev.type === "tool_execution_start") {
+          const action = describeToolAction(ev.toolName, ev.args);
+          activeRun.currentAction = action;
+          emitProgress(action);
           const line = `[tool -> ${ev.toolName}] ${summarizeToolArgs(ev.args)}`.trim();
           reportLines.push(line);
           conciseLog.push(line);
@@ -863,6 +948,7 @@ export async function runPiWorkerTask(
 
     const summary = [
       `status: ${statusLabel}`,
+      ...(displaySummary ? [`summary: ${displaySummary}`] : []),
       `provider: ${resolvedProviderId}`,
       `model: ${resolvedModelObj.id}`,
       `reasoningEffort: ${reasoningEffort}`,
@@ -910,6 +996,7 @@ export async function runPiWorkerTask(
       content: [{ type: "text", text: summary }],
     };
   } finally {
+    if (activeRunKey) activeWorkerRuns.delete(activeRunKey);
     if (cancelPollTimer) clearInterval(cancelPollTimer);
     if (timeoutTimer) clearTimeout(timeoutTimer);
     if (triggerAbort) activeAbortHandlers.delete(triggerAbort);

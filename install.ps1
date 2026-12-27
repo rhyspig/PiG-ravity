@@ -121,6 +121,7 @@ foreach ($srvFile in @(
     "scope-guard.mjs",
     "projects.mjs",
     "repo-map.mjs",
+    "update-check.mjs",
     "worker.mjs",
     "stats.mjs",
     "server.mjs",
@@ -158,6 +159,41 @@ if ($DryRun) {
     Fail "Failed to merge config.json (exit $LASTEXITCODE)"
   }
   Write-Host "    Merged config.json with any new default fields (user values preserved)"
+}
+
+# --- Write install metadata (UTF-8 without BOM) ---------------------------
+$InstallMetaPath = Join-Path $PluginTarget "install-meta.json"
+$InstallVersion = ""
+$SrcPluginJson = Join-Path $PluginSrc "plugin.json"
+if (Test-Path $SrcPluginJson) {
+  try {
+    $PluginJsonObj = Get-Content -Raw -Path $SrcPluginJson -Encoding UTF8 | ConvertFrom-Json
+    if ($null -ne $PluginJsonObj.version) { $InstallVersion = [string]$PluginJsonObj.version }
+  } catch {
+    $InstallVersion = ""
+  }
+}
+$InstallCommit = ""
+try {
+  $CommitOut = (& git -C $BundleRoot rev-parse --short HEAD 2>$null | Out-String).Trim()
+  if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($CommitOut)) {
+    $InstallCommit = $CommitOut
+  }
+} catch {
+  $InstallCommit = ""
+}
+if ($DryRun) {
+  Write-Host "[dry-run] Would write install-meta.json (version=$InstallVersion, commit=$InstallCommit) -> $InstallMetaPath"
+} else {
+  $InstallMeta = [ordered]@{
+    version       = $InstallVersion
+    commit        = $InstallCommit
+    sourceRepoDir = ($BundleRoot -replace '\\', '/')
+    installedAt   = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ")
+  }
+  $InstallMetaJson = ($InstallMeta | ConvertTo-Json -Depth 4) + "`n"
+  [System.IO.File]::WriteAllText($InstallMetaPath, $InstallMetaJson, [System.Text.UTF8Encoding]::new($false))
+  Write-Host "    Wrote install-meta.json (version=$InstallVersion, commit=$InstallCommit)"
 }
 
 # --- Build machine-specific foreground mcp_config.json (UTF-8 without BOM)

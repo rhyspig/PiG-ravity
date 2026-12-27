@@ -64,7 +64,20 @@ import {
   loadEditGuardConfig,
   canonicalRealpath as hookCanonicalRealpath,
 } from "../hooks/block-code-writes.mjs";
-import { runPiWorkerTask, waitForActiveWorkersShutdown } from "../server/worker.mjs";
+import {
+  getActiveWorkerRuns,
+  runPiWorkerTask,
+  waitForActiveWorkersShutdown,
+} from "../server/worker.mjs";
+import {
+  DEFAULT_UPDATE_SOURCES,
+  GITHUB_UPDATE_SOURCE,
+  UPDATE_CACHE_TTL_MS,
+  applyPluginUpdate,
+  checkForPluginUpdate,
+  compareSemver,
+  getCachedUpdateStatus,
+} from "../server/update-check.mjs";
 import {
   DASHBOARD_APP_URI,
   executeToolCall,
@@ -2238,7 +2251,11 @@ await test("generateRepoMap uses git ls-files, nested .gitignore, cache, version
       "utf8"
     );
 
-    const first = await generateRepoMap({ cwd: tmpRepo, stateRoot: tmpState });
+    const first = await generateRepoMap({
+      cwd: tmpRepo,
+      stateRoot: tmpState,
+      generate: true,
+    });
     // Cache lives in <projectRoot>/.pig-ravity/ and is excluded via .git/info/exclude.
     const projectDataDir = getProjectDataDir(tmpRepo);
     assert.equal(
@@ -2274,7 +2291,11 @@ await test("generateRepoMap uses git ls-files, nested .gitignore, cache, version
     const cacheData = JSON.parse(fs.readFileSync(cacheJsonPath, "utf8"));
     cacheData.parserVersion = PARSER_VERSION - 1;
     fs.writeFileSync(cacheJsonPath, JSON.stringify(cacheData), "utf8");
-    const mismatched = await generateRepoMap({ cwd: tmpRepo, stateRoot: tmpState });
+    const mismatched = await generateRepoMap({
+      cwd: tmpRepo,
+      stateRoot: tmpState,
+      generate: true,
+    });
     assert.equal(mismatched.stats.cacheHits, 0);
     assert.equal(mismatched.stats.parsedCount, mismatched.stats.totalFiles);
 
@@ -2315,7 +2336,11 @@ await test("generateRepoMap uses git ls-files, nested .gitignore, cache, version
       "utf8"
     );
     fs.writeFileSync(path.join(tmpNonGit, "ignored.txt"), "ignored\n", "utf8");
-    const fallback = await generateRepoMap({ cwd: tmpNonGit, stateRoot: tmpNonGitState });
+    const fallback = await generateRepoMap({
+      cwd: tmpNonGit,
+      stateRoot: tmpNonGitState,
+      generate: true,
+    });
     assert.match(fallback.text, /src\/a\.ts \| fn walkFallback/);
     assert.equal(fallback.text.includes("ignored.txt"), false);
     // Non-git project still caches under .pig-ravity/ without creating any .git artifacts.
@@ -2330,6 +2355,61 @@ await test("generateRepoMap uses git ls-files, nested .gitignore, cache, version
     rmDir(tmpState);
     rmDir(tmpNonGit);
     rmDir(tmpNonGitState);
+  }
+});
+
+// ===========================================================================
+// 5b. On-demand repo map
+// ===========================================================================
+
+await test("generateRepoMap stays EMPTY on demand, creates cache only with generate: true, then hits cache", async () => {
+  const tmp = mkTmp("pig-map-ondemand-");
+  const stateRoot = mkTmp("pig-map-ondemand-state-");
+  try {
+    const projectDataDir = getProjectDataDir(tmp);
+    const cacheJsonPath = path.join(projectDataDir, "repo-map.json");
+    assert.equal(fs.existsSync(path.join(tmp, ".pig-ravity")), false);
+
+    // Empty project: default call returns EMPTY and must not create .pig-ravity/.
+    const empty = await generateRepoMap({ cwd: tmp, stateRoot });
+    assert.match(empty.text, /status=EMPTY/);
+    assert.equal(empty.stats.empty, true);
+    assert.equal(empty.stats.generated, false);
+    assert.equal(fs.existsSync(path.join(tmp, ".pig-ravity")), false);
+    assert.equal(fs.existsSync(projectDataDir), false);
+
+    // Source files exist, but the index is still not generated until asked.
+    fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, "src", "index.ts"),
+      "export function bootApp() {}\nexport const VERSION = 1;\n",
+      "utf8"
+    );
+    const stillEmpty = await generateRepoMap({ cwd: tmp, stateRoot });
+    assert.match(stillEmpty.text, /status=EMPTY/);
+    assert.equal(stillEmpty.stats.empty, true);
+    assert.equal(fs.existsSync(path.join(tmp, ".pig-ravity")), false);
+
+    // generate: true persists the index under <project>/.pig-ravity/.
+    const generated = await generateRepoMap({ cwd: tmp, stateRoot, generate: true });
+    assert.equal(generated.stats.empty, false);
+    assert.equal(generated.stats.generated, true);
+    assert.equal(generated.stats.totalFiles, 1);
+    assert.match(generated.text, /src\/index\.ts \| fn bootApp, const VERSION/);
+    assert.equal(fs.existsSync(cacheJsonPath), true);
+    const parsedCache = JSON.parse(fs.readFileSync(cacheJsonPath, "utf8"));
+    assert.equal(parsedCache.parserVersion, PARSER_VERSION);
+    assert.ok(parsedCache.files["src/index.ts"]);
+
+    // A subsequent default call hits the cache and returns the symbol table.
+    const cached = await generateRepoMap({ cwd: tmp, stateRoot });
+    assert.equal(cached.stats.empty, false);
+    assert.equal(cached.stats.cacheHits, 1);
+    assert.equal(cached.stats.parsedCount, 0);
+    assert.match(cached.text, /src\/index\.ts \| fn bootApp, const VERSION/);
+  } finally {
+    rmDir(tmp);
+    rmDir(stateRoot);
   }
 });
 
@@ -2850,6 +2930,7 @@ await test("exportShareableModelConfig exports model-only profile and strips sec
     assert.deepEqual(Object.keys(profile).sort(), [
       "allowUnrestricted",
       "antigravityCodeEdit",
+      "autoUpdate",
       "customProviders",
       "defaultModel",
       "defaultProvider",
@@ -2862,6 +2943,7 @@ await test("exportShareableModelConfig exports model-only profile and strips sec
     assert.equal(profile.defaultModel, "m1");
     assert.equal(profile.reasoningEffort, "high");
     assert.equal(profile.allowUnrestricted, true);
+    assert.equal(profile.autoUpdate, true);
     assert.deepEqual(profile.antigravityCodeEdit, { mode: "strict" });
     assert.deepEqual(profile.maxStepsByEffort, { low: 7, high: 21, max: 31 });
     assert.deepEqual(profile.timeoutSecByEffort, { low: 40, high: 80, max: 120 });
@@ -2972,6 +3054,7 @@ await test("exportShareableModelConfig exports model-only profile and strips sec
       "https://raw.example.com/anthropic"
     );
     assert.equal(rawProfile.allowUnrestricted, true);
+    assert.equal(rawProfile.autoUpdate, true);
     assert.deepEqual(rawProfile.antigravityCodeEdit, { mode: "allow" });
     assert.deepEqual(rawProfile.maxStepsByEffort, { low: 1, high: 2, max: 3 });
     assert.deepEqual(rawProfile.timeoutSecByEffort, { low: 10, high: 20, max: 30 });
@@ -3241,6 +3324,432 @@ await test("executeToolCall exposes shareableModelConfig and imports modelProfil
   } finally {
     rmDir(tmp);
     rmDir(stateRoot);
+  }
+});
+
+// ===========================================================================
+// 8b. GitHub update source, cache, and in-place update
+// ===========================================================================
+
+await test("GITHUB_UPDATE_SOURCE is the sole update source and compareSemver orders versions", () => {
+  assert.equal(DEFAULT_UPDATE_SOURCES.length, 1);
+  assert.equal(DEFAULT_UPDATE_SOURCES[0], GITHUB_UPDATE_SOURCE);
+  assert.equal(GITHUB_UPDATE_SOURCE.id, "github");
+
+  for (const key of ["pluginJsonUrl", "commitApiUrl", "tarballUrl", "releaseUrl"]) {
+    const url = GITHUB_UPDATE_SOURCE[key];
+    assert.equal(typeof url, "string", `missing ${key}`);
+    assert.match(
+      url,
+      /^https:\/\/(raw\.githubusercontent\.com|api\.github\.com|codeload\.github\.com|github\.com)\/(?:repos\/)?rhyspig\/PiG-ravity/
+    );
+    assert.equal(url.includes("stupidbrain"), false, `${key} must not point to legacy host`);
+  }
+  assert.equal(JSON.stringify(GITHUB_UPDATE_SOURCE).includes("stupidbrain"), false);
+  assert.equal(JSON.stringify(DEFAULT_UPDATE_SOURCES).includes("stupidbrain"), false);
+
+  assert.equal(compareSemver("2.1.0", "2.0.0"), 1);
+  assert.equal(compareSemver("2.0.0", "2.0.0"), 0);
+  assert.equal(compareSemver("v1.9.9", "2.0.0"), -1);
+  assert.equal(compareSemver("2.0.10", "2.0.2"), 1);
+});
+
+await test("checkForPluginUpdate caches results for 6h and bypasses cache on force", async () => {
+  const tmp = mkTmp("pig-update-cache-");
+  const pluginRoot = path.join(tmp, "plugin");
+  const stateRoot = path.join(tmp, "state");
+  try {
+    fs.mkdirSync(pluginRoot, { recursive: true });
+    fs.writeFileSync(
+      path.join(pluginRoot, "plugin.json"),
+      JSON.stringify({ name: "pig-ravity", version: "2.0.0" }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(pluginRoot, "install-meta.json"),
+      JSON.stringify({ version: "2.0.0", commit: "aaaaaaa" }),
+      "utf8"
+    );
+
+    let fetchCalls = 0;
+    const makeFetch = (version, sha) => async (url) => {
+      fetchCalls += 1;
+      if (String(url).includes("plugin.json")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ version }) };
+      }
+      return { ok: true, status: 200, text: async () => JSON.stringify({ sha }) };
+    };
+
+    const baseNow = Date.now();
+    const first = await checkForPluginUpdate({
+      pluginRoot,
+      stateRoot,
+      fetchImpl: makeFetch("2.1.0", "bbbbbbb1234567890"),
+      nowMs: baseNow,
+      logger: silentLogger,
+    });
+    assert.equal(first.cached, false);
+    assert.equal(first.hasUpdate, true);
+    assert.equal(first.latestVersion, "2.1.0");
+    assert.equal(first.latestCommit, "bbbbbbb");
+    assert.equal(first.source, "github");
+    assert.equal(first.releaseUrl, GITHUB_UPDATE_SOURCE.releaseUrl);
+    assert.equal(fetchCalls, 2);
+    assert.equal(fs.existsSync(path.join(stateRoot, "update-check.json")), true);
+
+    // Cache hit within the 6h TTL must not perform any network requests.
+    const cachedHit = await checkForPluginUpdate({
+      pluginRoot,
+      stateRoot,
+      nowMs: baseNow + 60 * 60 * 1000,
+      fetchImpl: async () => {
+        throw new Error("cache hit must not fetch");
+      },
+      logger: silentLogger,
+    });
+    assert.equal(cachedHit.cached, true);
+    assert.equal(cachedHit.hasUpdate, true);
+    assert.equal(cachedHit.latestVersion, "2.1.0");
+    assert.equal(fetchCalls, 2);
+
+    // After the TTL expires, the remote is queried again.
+    const afterTtl = await checkForPluginUpdate({
+      pluginRoot,
+      stateRoot,
+      fetchImpl: makeFetch("2.0.0", "aaaaaaa999999999"),
+      nowMs: baseNow + UPDATE_CACHE_TTL_MS + 1,
+      logger: silentLogger,
+    });
+    assert.equal(afterTtl.cached, false);
+    assert.equal(afterTtl.hasUpdate, false);
+    assert.equal(fetchCalls, 4);
+
+    // force: true bypasses a fresh cache.
+    const forced = await checkForPluginUpdate({
+      pluginRoot,
+      stateRoot,
+      force: true,
+      fetchImpl: makeFetch("2.1.0", "bbbbbbb1234567890"),
+      nowMs: baseNow + 1000,
+      logger: silentLogger,
+    });
+    assert.equal(forced.cached, false);
+    assert.equal(forced.hasUpdate, true);
+    assert.equal(fetchCalls, 6);
+  } finally {
+    rmDir(tmp);
+  }
+});
+
+await test("applyPluginUpdate skips source repos and updates standalone installs preserving config & credentials", async () => {
+  const tmp = mkTmp("pig-update-apply-");
+  try {
+    // 1) Inside a source repository (.git ancestor): refuse to overwrite.
+    const devRepo = path.join(tmp, "dev-repo");
+    const devPluginRoot = path.join(devRepo, "plugins", "pig-ravity");
+    fs.mkdirSync(path.join(devRepo, ".git"), { recursive: true });
+    fs.mkdirSync(devPluginRoot, { recursive: true });
+    fs.writeFileSync(
+      path.join(devPluginRoot, "plugin.json"),
+      JSON.stringify({ name: "pig-ravity", version: "2.0.0" }),
+      "utf8"
+    );
+    const skipped = await applyPluginUpdate({
+      pluginRoot: devPluginRoot,
+      stateRoot: path.join(tmp, "dev-state"),
+      fetchImpl: async () => {
+        throw new Error("dev repo must skip before downloading");
+      },
+      extractTarImpl: async () => {
+        throw new Error("dev repo must skip before extracting");
+      },
+    });
+    assert.equal(skipped.ok, false);
+    assert.equal(skipped.skipped, "dev_repo");
+
+    // 2) Standalone install: end-to-end update with mocked download/extract.
+    const installDir = path.join(tmp, "installed", "pig-ravity");
+    const installState = path.join(installDir, "state");
+    fs.mkdirSync(path.join(installDir, "server"), { recursive: true });
+    fs.mkdirSync(installState, { recursive: true });
+    fs.writeFileSync(
+      path.join(installDir, "plugin.json"),
+      JSON.stringify({ name: "pig-ravity", version: "2.0.0" }, null, 2),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(installDir, "install-meta.json"),
+      JSON.stringify(
+        { version: "2.0.0", commit: "oldcomm", installedAt: "2024-01-01T00:00:00.000Z" },
+        null,
+        2
+      ),
+      "utf8"
+    );
+    fs.writeFileSync(path.join(installDir, "README.md"), "old-readme", "utf8");
+    fs.writeFileSync(
+      path.join(installDir, "config.json"),
+      JSON.stringify(
+        {
+          defaultProvider: "user-provider",
+          defaultModel: "user-model",
+          reasoningEffort: "high",
+          allowUnrestricted: false,
+          autoUpdate: false,
+          antigravityCodeEdit: { mode: "strict" },
+          customProviders: {},
+          userExtra: "keep-me",
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+    const credPath = path.join(installState, "credentials.json");
+    const credContent = JSON.stringify(
+      { providers: { "user-provider": { apiKey: "sk-user-secret" } } },
+      null,
+      2
+    );
+    fs.writeFileSync(credPath, credContent, "utf8");
+    const lockContent = JSON.stringify({ lockfileVersion: 3, name: "same-lock" }, null, 2);
+    fs.writeFileSync(
+      path.join(installDir, "server", "package-lock.json"),
+      lockContent,
+      "utf8"
+    );
+    fs.writeFileSync(path.join(installDir, "server", "server.mjs"), "// old server\n", "utf8");
+
+    let extractCalled = false;
+    const extractTarImpl = async ({ archivePath, extractDir }) => {
+      extractCalled = true;
+      assert.equal(fs.existsSync(archivePath), true);
+      const root = path.join(extractDir, "PiG-ravity-main", "plugins", "pig-ravity");
+      fs.mkdirSync(path.join(root, "server"), { recursive: true });
+      fs.writeFileSync(
+        path.join(root, "plugin.json"),
+        JSON.stringify({ name: "pig-ravity", version: "2.1.0" }, null, 2),
+        "utf8"
+      );
+      fs.writeFileSync(path.join(root, "README.md"), "# new readme\n", "utf8");
+      fs.writeFileSync(
+        path.join(root, "config.json"),
+        JSON.stringify(
+          {
+            defaultProvider: "",
+            defaultModel: "",
+            reasoningEffort: "low",
+            allowUnrestricted: false,
+            autoUpdate: true,
+            antigravityCodeEdit: { mode: "ask" },
+            customProviders: {},
+            archiveOnlyDefault: "added",
+          },
+          null,
+          2
+        ),
+        "utf8"
+      );
+      fs.writeFileSync(
+        path.join(root, "server", "package-lock.json"),
+        lockContent,
+        "utf8"
+      );
+      fs.writeFileSync(path.join(root, "server", "server.mjs"), "// new server\n", "utf8");
+    };
+
+    const fetchImpl = async (url) => {
+      assert.equal(url, GITHUB_UPDATE_SOURCE.tarballUrl);
+      return {
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => Buffer.from("fake-tarball", "utf8"),
+      };
+    };
+
+    const applied = await applyPluginUpdate({
+      pluginRoot: installDir,
+      stateRoot: installState,
+      source: GITHUB_UPDATE_SOURCE,
+      latestVersion: "2.1.0",
+      latestCommit: "newcommit1234567890",
+      fetchImpl,
+      extractTarImpl,
+      logger: silentLogger,
+    });
+    assert.equal(applied.ok, true, applied.error);
+    assert.equal(applied.updatedFrom, "2.0.0");
+    assert.equal(applied.updatedTo, "2.1.0");
+    assert.equal(applied.commit, "newcomm");
+    assert.equal(applied.depsUpdated, false);
+    assert.equal(extractCalled, true);
+
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(installDir, "plugin.json"), "utf8")).version,
+      "2.1.0"
+    );
+    assert.equal(fs.readFileSync(path.join(installDir, "README.md"), "utf8"), "# new readme\n");
+    assert.equal(
+      fs.readFileSync(path.join(installDir, "server", "server.mjs"), "utf8"),
+      "// new server\n"
+    );
+
+    // User credentials and config values must survive the update.
+    assert.equal(fs.readFileSync(credPath, "utf8"), credContent);
+    const mergedCfg = JSON.parse(fs.readFileSync(path.join(installDir, "config.json"), "utf8"));
+    assert.equal(mergedCfg.defaultProvider, "user-provider");
+    assert.equal(mergedCfg.defaultModel, "user-model");
+    assert.equal(mergedCfg.reasoningEffort, "high");
+    assert.equal(mergedCfg.autoUpdate, false);
+    assert.equal(mergedCfg.antigravityCodeEdit.mode, "strict");
+    assert.equal(mergedCfg.userExtra, "keep-me");
+    assert.equal(mergedCfg.archiveOnlyDefault, "added");
+
+    const meta = JSON.parse(fs.readFileSync(path.join(installDir, "install-meta.json"), "utf8"));
+    assert.equal(meta.version, "2.1.0");
+    assert.equal(meta.commit, "newcomm");
+    assert.equal(meta.source, "github");
+
+    const cachedStatus = getCachedUpdateStatus({ pluginRoot: installDir, stateRoot: installState });
+    assert.ok(cachedStatus, "expected update cache after apply");
+    assert.equal(cachedStatus.updatedTo, "2.1.0");
+    assert.equal(cachedStatus.hasUpdate, false);
+    assert.equal(fs.existsSync(path.join(installState, "update.lock")), false);
+  } finally {
+    rmDir(tmp);
+  }
+});
+
+// ===========================================================================
+// 8c. Worker summaries, active runs, progress, and server input validation
+// ===========================================================================
+
+await test("Worker exposes Chinese summary, active runs, and Chinese onProgress callbacks", async () => {
+  const tmp = mkTmp("pig-worker-summary-");
+  const stateRoot = mkTmp("pig-worker-summary-state-");
+  try {
+    const progress = [];
+    let activeDuringPrompt = [];
+    const model = makeWorkerModel();
+    const Agent = createMockAgentClass({
+      onPrompt: async () => {
+        activeDuringPrompt = getActiveWorkerRuns();
+      },
+    });
+    const res = await runPiWorkerTask(
+      {
+        task: "Inspect repository",
+        summary: "检查仓库结构",
+        provider: "mock-prov",
+        model: "mock-model",
+        read_only: true,
+        cwd: tmp,
+      },
+      {
+        stateRoot,
+        deps: makeWorkerDeps({ model, Agent }),
+        onProgress: (p) => progress.push(p),
+      }
+    );
+    assert.equal(res.isError, false);
+    assert.match(res.content[0].text, /summary: 检查仓库结构/);
+
+    assert.ok(progress.length >= 1, "expected onProgress callbacks");
+    for (const p of progress) {
+      assert.equal(typeof p.message, "string");
+      assert.match(p.message, /[\u4e00-\u9fff]/, `progress must be Chinese: ${p.message}`);
+    }
+    assert.ok(progress.some((p) => /第 1\/\d+ 步完成/.test(p.message)));
+
+    assert.equal(activeDuringPrompt.length, 1);
+    const run = activeDuringPrompt[0];
+    assert.equal(run.summary, "检查仓库结构");
+    assert.equal(run.provider, "mock-prov");
+    assert.equal(run.model, "mock-model");
+    assert.equal(run.project, path.basename(path.resolve(tmp)));
+    assert.equal(run.maxSteps, 12);
+    assert.equal(typeof run.startedAtMs, "number");
+    assert.equal(getActiveWorkerRuns().length, 0);
+  } finally {
+    rmDir(tmp);
+    rmDir(stateRoot);
+  }
+});
+
+await test("validateToolArgs enforces summary, generate, autoUpdate and applyUpdate types", () => {
+  const badSummary = validateToolArgs("pig_run", { task: "x", summary: 123 });
+  assert.ok(badSummary?.isError);
+  assert.match(badSummary.content[0].text, /summary must be a string/);
+  assert.equal(validateToolArgs("pig_run", { task: "x", summary: "补齐更新检测测试" }), null);
+
+  const badGenerate = validateToolArgs("pig_repo_map", { cwd: ".", generate: "true" });
+  assert.ok(badGenerate?.isError);
+  assert.match(badGenerate.content[0].text, /generate must be a boolean/);
+  assert.equal(validateToolArgs("pig_repo_map", { cwd: ".", generate: true }), null);
+
+  const badAutoUpdate = validateToolArgs("pig_ui_save_config", { autoUpdate: "false" });
+  assert.ok(badAutoUpdate?.isError);
+  assert.match(badAutoUpdate.content[0].text, /autoUpdate must be a boolean/);
+  assert.equal(validateToolArgs("pig_ui_save_config", { autoUpdate: false }), null);
+
+  const badApplyUpdate = validateToolArgs("pig_ui_get_state", { applyUpdate: "yes" });
+  assert.ok(badApplyUpdate?.isError);
+  assert.match(badApplyUpdate.content[0].text, /applyUpdate must be a boolean/);
+  assert.equal(validateToolArgs("pig_ui_get_state", { applyUpdate: true }), null);
+});
+
+// ===========================================================================
+// 8d. autoUpdate config default, persistence, and profile round-trip
+// ===========================================================================
+
+await test("autoUpdate defaults to true, persists via savePluginConfig, and round-trips through shareable profile", () => {
+  const tmp = mkTmp("pig-autoupdate-cfg-");
+  try {
+    const cfgPath = path.join(tmp, "config.json");
+    const defaults = loadPluginConfig(path.join(tmp, "missing.json"));
+    assert.equal(defaults.autoUpdate, true);
+
+    const disabled = savePluginConfig({ autoUpdate: false }, cfgPath);
+    assert.equal(disabled.autoUpdate, false);
+    assert.equal(JSON.parse(fs.readFileSync(cfgPath, "utf8")).autoUpdate, false);
+
+    // Non-boolean values are ignored and the persisted boolean is kept.
+    const ignored = savePluginConfig({ autoUpdate: "true" }, cfgPath);
+    assert.equal(ignored.autoUpdate, false);
+
+    // A config file without autoUpdate falls back to the default true.
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({ defaultProvider: "openai" }, null, 2),
+      "utf8"
+    );
+    assert.equal(loadPluginConfig(cfgPath).autoUpdate, true);
+
+    const exportedDefault = exportShareableModelConfig(loadPluginConfig(cfgPath));
+    assert.equal(exportedDefault.autoUpdate, true);
+    const exportedOff = exportShareableModelConfig(
+      savePluginConfig({ autoUpdate: false }, cfgPath)
+    );
+    assert.equal(exportedOff.autoUpdate, false);
+
+    const importedOn = importShareableModelConfig(
+      { schema: MODEL_PROFILE_SCHEMA, autoUpdate: true },
+      cfgPath
+    );
+    assert.equal(importedOn.autoUpdate, true);
+    assert.equal(JSON.parse(fs.readFileSync(cfgPath, "utf8")).autoUpdate, true);
+
+    const importedOff = importShareableModelConfig({ autoUpdate: false }, cfgPath);
+    assert.equal(importedOff.autoUpdate, false);
+
+    const importedNonBool = importShareableModelConfig(
+      { autoUpdate: "no", defaultModel: "m" },
+      cfgPath
+    );
+    assert.equal(importedNonBool.autoUpdate, false);
+    assert.equal(importedNonBool.defaultModel, "m");
+  } finally {
+    rmDir(tmp);
   }
 });
 

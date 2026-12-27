@@ -2,7 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { ensureProjectDataDir, resolveProjectDataRoot } from "./projects.mjs";
+import {
+  ensureProjectDataDir,
+  getProjectDataDir,
+  resolveProjectDataRoot,
+} from "./projects.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -253,11 +257,82 @@ async function writeFileAtomic(filePath, content) {
   }
 }
 
+function normalizeSubdirPrefix(subdir) {
+  if (typeof subdir !== "string") return "";
+  return subdir
+    .trim()
+    .replaceAll("\\", "/")
+    .replace(/^\.?\/+/, "")
+    .replace(/\/+$/, "");
+}
+
+export function checkRepoMapCache({ cwd, subdir = "", antigravityProjectsDir } = {}) {
+  const rootDir = path.resolve(typeof cwd === "string" && cwd.trim() ? cwd : ".");
+  const { projectRoot } = resolveProjectDataRoot(rootDir, { antigravityProjectsDir });
+  const cacheDir = getProjectDataDir(projectRoot);
+  const cacheJsonPath = path.join(cacheDir, "repo-map.json");
+  const cacheTxtPath = path.join(cacheDir, "repo-map.txt");
+  const base = {
+    exists: false,
+    empty: true,
+    cacheDir,
+    cacheJsonPath,
+    cacheTxtPath,
+    fileCount: 0,
+    updatedAt: null,
+  };
+
+  let parsed;
+  try {
+    if (!fs.existsSync(cacheJsonPath)) return base;
+    parsed = JSON.parse(fs.readFileSync(cacheJsonPath, "utf8"));
+  } catch {
+    return base;
+  }
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    parsed.parserVersion !== PARSER_VERSION ||
+    !parsed.files ||
+    typeof parsed.files !== "object" ||
+    Array.isArray(parsed.files)
+  ) {
+    return base;
+  }
+
+  const allKeys = Object.keys(parsed.files);
+  if (allKeys.length === 0) {
+    return {
+      ...base,
+      exists: true,
+      empty: true,
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
+    };
+  }
+
+  const prefix = normalizeSubdirPrefix(subdir);
+  const scopedKeys = prefix
+    ? allKeys.filter((k) => k === prefix || k.startsWith(`${prefix}/`))
+    : allKeys;
+  const updatedAt = typeof parsed.updatedAt === "string" ? parsed.updatedAt : null;
+
+  return {
+    exists: true,
+    empty: scopedKeys.length === 0,
+    cacheDir,
+    cacheJsonPath,
+    cacheTxtPath,
+    fileCount: scopedKeys.length,
+    updatedAt,
+  };
+}
+
 export async function generateRepoMap({
   cwd,
   subdir = "",
   maxLines = 250,
   refresh = false,
+  generate = false,
   stateRoot,
   antigravityProjectsDir,
 }) {
@@ -282,6 +357,32 @@ export async function generateRepoMap({
   }
 
   const subdirPrefix = hasSubdir ? relScan.replaceAll("\\", "/") + "/" : "";
+  const cacheInfo = checkRepoMapCache({ cwd: rootDir, subdir, antigravityProjectsDir });
+  if (!generate && !refresh && cacheInfo.empty) {
+    const elapsedMs = Date.now() - startedAt;
+    const emptyLabel = `${rootDir.replaceAll("\\", "/")}${subdir ? ` / ${subdir}` : ""}`;
+    const emptyCacheJson = cacheInfo.cacheJsonPath.replaceAll("\\", "/");
+    return {
+      text: [
+        `# Repo Map (${emptyLabel})`,
+        "status=EMPTY",
+        `cache=${emptyCacheJson}`,
+        "hint=项目 .pig-ravity 中尚未生成代码地图缓存。请由宿主模型结合当前任务复杂度自主决定是否需要生成；如需生成，请再次调用 pig_repo_map 并传入 generate: true。",
+        "",
+      ].join("\n"),
+      stats: {
+        empty: true,
+        generated: false,
+        totalFiles: 0,
+        shownLines: 0,
+        parsedCount: 0,
+        cacheHits: 0,
+        elapsedMs,
+        cachePath: emptyCacheJson,
+      },
+    };
+  }
+
   const { projectRoot } = resolveProjectDataRoot(rootDir, { antigravityProjectsDir });
   const cacheDir = ensureProjectDataDir(projectRoot);
   const cacheJsonPath = path.join(cacheDir, "repo-map.json");
@@ -388,6 +489,8 @@ export async function generateRepoMap({
   return {
     text: mapText,
     stats: {
+      empty: false,
+      generated: true,
       totalFiles: files.length,
       shownLines: clipped.length,
       parsedCount,

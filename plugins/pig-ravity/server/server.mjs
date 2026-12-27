@@ -31,11 +31,18 @@ import { generateRepoMap } from "./repo-map.mjs";
 import { aggregatePluginStats, VALID_RANGES } from "./stats.mjs";
 import {
   abortAllActiveWorkers,
+  getActiveWorkerRuns,
   runPiWorkerTask,
   waitForActiveWorkersShutdown,
 } from "./worker.mjs";
+import {
+  applyPluginUpdate,
+  checkForPluginUpdate,
+  getCachedUpdateStatus,
+} from "./update-check.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
+const PLUGIN_INSTALL_ROOT = path.resolve(SERVER_DIR, "..");
 
 export const DASHBOARD_APP_URI = "ui://pig-ravity/dashboard.html";
 
@@ -101,6 +108,11 @@ const TOOL_DEFINITIONS = [
           type: "boolean",
           description: "Set true to bypass incremental mtime cache and re-parse all files.",
         },
+        generate: {
+          type: "boolean",
+          description:
+            "Set true to generate and persist the index into <project>/.pig-ravity/ when cache is empty.",
+        },
       },
       required: ["cwd"],
       additionalProperties: false,
@@ -113,6 +125,11 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
+        summary: {
+          type: "string",
+          description:
+            "简短中文任务标题（6-16字，如「修复面板截断」），便于对话与面板人类阅读",
+        },
         task: {
           type: "string",
           description:
@@ -224,6 +241,19 @@ const TOOL_DEFINITIONS = [
           type: "boolean",
           description: "Force re-reading environment credentials from the OS (default false).",
         },
+        forceUpdateCheck: {
+          type: "boolean",
+          description: "Force a fresh remote plugin update check (default false).",
+        },
+        checkUpdate: {
+          type: "boolean",
+          description: "Run a plugin update check (uses cache unless forceUpdateCheck is true).",
+        },
+        applyUpdate: {
+          type: "boolean",
+          description:
+            "Apply the latest plugin update from GitHub immediately (auto-skipped inside a source repository).",
+        },
       },
       additionalProperties: false,
     },
@@ -246,6 +276,10 @@ const TOOL_DEFINITIONS = [
         allowUnrestricted: {
           type: "boolean",
           description: "Allow pig_run with allow_unrestricted: true.",
+        },
+        autoUpdate: {
+          type: "boolean",
+          description: "Automatically download and apply updates from GitHub when available (default true).",
         },
         maxStepsByEffort: NUMERIC_TIER_MAP_SCHEMA("Max steps per effort tier."),
         timeoutSecByEffort: NUMERIC_TIER_MAP_SCHEMA("Timeout seconds per effort tier."),
@@ -523,7 +557,14 @@ function buildTestProviderPayloadError(provider, model, message) {
 export async function executeToolCall(
   name,
   args,
-  { extra = {}, logger, stateRoot = STATE_ROOT, configPath = CONFIG_PATH, deps } = {}
+  {
+    extra = {},
+    logger,
+    stateRoot = STATE_ROOT,
+    configPath = CONFIG_PATH,
+    deps,
+    server,
+  } = {}
 ) {
   const activeLogger = logger || createLogger(stateRoot);
 
@@ -545,6 +586,10 @@ export async function executeToolCall(
   const deleteKeyFn = deps?.deleteStoredApiKey || deleteStoredApiKey;
   const aggregateStatsFn =
     deps?.aggregatePluginStats || deps?.aggregateStats || aggregatePluginStats;
+  const checkForUpdateFn = deps?.checkForPluginUpdate || checkForPluginUpdate;
+  const applyUpdateFn = deps?.applyPluginUpdate || applyPluginUpdate;
+  const getCachedUpdateFn = deps?.getCachedUpdateStatus || getCachedUpdateStatus;
+  const getActiveRunsFn = deps?.getActiveWorkerRuns || getActiveWorkerRuns;
 
   try {
     if (name === "pig_list_providers") {
@@ -568,6 +613,7 @@ export async function executeToolCall(
         subdir: typeof a.subdir === "string" ? a.subdir : "",
         maxLines: typeof a.max_lines === "number" ? a.max_lines : undefined,
         refresh: a.refresh === true,
+        generate: a.generate === true,
         stateRoot,
       });
       activeLogger.info("tool.pig_repo_map", res?.stats);
@@ -575,11 +621,50 @@ export async function executeToolCall(
     }
 
     if (name === "pig_run") {
+      const progressToken = extra?._meta?.progressToken;
+      const sendNotificationFn =
+        typeof extra?.sendNotification === "function" ? extra.sendNotification : null;
+      const onProgress = (p) => {
+        const message =
+          p && typeof p.message === "string" && p.message.trim()
+            ? p.message.trim()
+            : "任务执行中";
+        const step = Number.isFinite(Number(p?.step)) ? Number(p.step) : 0;
+        const total =
+          Number.isFinite(Number(p?.total)) && Number(p.total) > 0
+            ? Number(p.total)
+            : undefined;
+        if (sendNotificationFn && progressToken !== undefined && progressToken !== null) {
+          try {
+            const params = { progressToken, progress: step, message };
+            if (total !== undefined) params.total = total;
+            Promise.resolve(
+              sendNotificationFn({ method: "notifications/progress", params })
+            ).catch(() => {});
+          } catch {
+            // best-effort progress notification
+          }
+        }
+        try {
+          if (server && typeof server.sendLoggingMessage === "function") {
+            Promise.resolve(
+              server.sendLoggingMessage({
+                level: "info",
+                logger: "pig-ravity",
+                data: message,
+              })
+            ).catch(() => {});
+          }
+        } catch {
+          // best-effort logging message
+        }
+      };
       return await runWorkerFn(a, {
         extra,
         logger: activeLogger,
         stateRoot,
         deps,
+        onProgress,
       });
     }
 
@@ -597,6 +682,11 @@ export async function executeToolCall(
         stats,
         config: pluginCfg,
         activeProviderStatus,
+        updateStatus: getCachedUpdateFn({
+          pluginRoot: PLUGIN_INSTALL_ROOT,
+          stateRoot,
+        }),
+        activeRuns: getActiveRunsFn(),
       };
       activeLogger.info("tool.pig_dashboard", {
         tab,
@@ -628,7 +718,60 @@ export async function executeToolCall(
         stats,
         config: pluginCfg,
         shareableModelConfig: exportShareableModelConfig(pluginCfg),
+        activeRuns: getActiveRunsFn(),
+        updateStatus: null,
       };
+      if (a.applyUpdate === true) {
+        try {
+          payload.updateApplyResult = await applyUpdateFn({
+            pluginRoot: PLUGIN_INSTALL_ROOT,
+            stateRoot,
+            logger: activeLogger,
+          });
+        } catch (err) {
+          payload.updateApplyResult = {
+            ok: false,
+            error: err?.message || String(err),
+          };
+        }
+      }
+      const wantUpdateCheck = a.checkUpdate === true || a.forceUpdateCheck === true;
+      if (wantUpdateCheck) {
+        try {
+          payload.updateStatus = await checkForUpdateFn({
+            pluginRoot: PLUGIN_INSTALL_ROOT,
+            stateRoot,
+            force: a.forceUpdateCheck === true,
+            autoUpdate: Boolean(pluginCfg.autoUpdate),
+            logger: activeLogger,
+          });
+        } catch {
+          payload.updateStatus = getCachedUpdateFn({
+            pluginRoot: PLUGIN_INSTALL_ROOT,
+            stateRoot,
+          });
+        }
+      } else {
+        payload.updateStatus = getCachedUpdateFn({
+          pluginRoot: PLUGIN_INSTALL_ROOT,
+          stateRoot,
+        });
+        if (!payload.updateStatus && a.applyUpdate !== true) {
+          // Trigger a silent, non-blocking background check to warm the cache
+          try {
+            Promise.resolve(
+              checkForUpdateFn({
+                pluginRoot: PLUGIN_INSTALL_ROOT,
+                stateRoot,
+                autoUpdate: Boolean(pluginCfg.autoUpdate),
+                logger: activeLogger,
+              })
+            ).catch(() => {});
+          } catch {
+            // ignore
+          }
+        }
+      }
       if (includeCatalog) {
         payload.providers = await fullCatalogFn(pluginCfg, {
           stateRoot,
@@ -958,6 +1101,7 @@ export function createPigMcpServer(opts = {}) {
       stateRoot,
       configPath,
       deps,
+      server,
     });
   });
 

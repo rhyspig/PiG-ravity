@@ -158,6 +158,7 @@ for srv_file in \
   scope-guard.mjs \
   projects.mjs \
   repo-map.mjs \
+  update-check.mjs \
   worker.mjs \
   stats.mjs \
   server.mjs \
@@ -191,6 +192,36 @@ if [[ "${DRY_RUN}" == "1" ]]; then
 else
   node "${MERGE_SCRIPT}" "${CONFIG_SRC}" "${CONFIG_DST}"
   echo "    Merged config.json with any new default fields (user values preserved)"
+fi
+
+# --- Write install metadata (UTF-8 without BOM) -----------------------------
+INSTALL_META_PATH="${PLUGIN_TARGET}/install-meta.json"
+INSTALL_VERSION="$(node -e '
+try {
+  const fs = require("node:fs");
+  const p = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  if (typeof p.version === "string") process.stdout.write(p.version);
+} catch {}
+' "${PLUGIN_SRC}/plugin.json")"
+INSTALL_COMMIT="$(git -C "${SCRIPT_DIR}" rev-parse --short HEAD 2>/dev/null || true)"
+if [[ "${DRY_RUN}" == "1" ]]; then
+  plan "Would write install-meta.json (version=${INSTALL_VERSION}, commit=${INSTALL_COMMIT}) -> ${INSTALL_META_PATH}"
+else
+  INSTALL_META_PATH="${INSTALL_META_PATH}" \
+  INSTALL_VERSION="${INSTALL_VERSION}" \
+  INSTALL_COMMIT="${INSTALL_COMMIT}" \
+  SOURCE_REPO_DIR="${SCRIPT_DIR}" \
+  node -e '
+const fs = require("node:fs");
+const meta = {
+  version: process.env.INSTALL_VERSION || "",
+  commit: process.env.INSTALL_COMMIT || "",
+  sourceRepoDir: process.env.SOURCE_REPO_DIR || "",
+  installedAt: new Date().toISOString()
+};
+fs.writeFileSync(process.env.INSTALL_META_PATH, JSON.stringify(meta, null, 2) + "\n", "utf8");
+'
+  echo "    Wrote install-meta.json (version=${INSTALL_VERSION}, commit=${INSTALL_COMMIT})"
 fi
 
 # --- Build machine-specific foreground mcp_config.json (UTF-8 without BOM) -

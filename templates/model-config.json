@@ -17,6 +17,7 @@
     "mode": "ask"
   },
   "allowUnrestricted": false,
+  "autoUpdate": true,
   "customProviders": {
     "my-openai-compatible": {
       "name": "My OpenAI-Compatible Endpoint",

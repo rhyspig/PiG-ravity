@@ -219,6 +219,7 @@ function createDefaultConfig() {
     defaultModel: DEFAULT_MODEL,
     reasoningEffort: DEFAULT_REASONING_EFFORT,
     allowUnrestricted: false,
+    autoUpdate: true,
     maxStepsByEffort: { ...DEFAULT_MAX_STEPS_BY_EFFORT },
     timeoutSecByEffort: { ...DEFAULT_TIMEOUT_BY_EFFORT },
     antigravityCodeEdit: { mode: "ask" },
@@ -401,6 +402,8 @@ export function loadPluginConfig(configPath = CONFIG_PATH) {
         defaults.reasoningEffort
       ),
       allowUnrestricted: parsed.allowUnrestricted === true,
+      autoUpdate:
+        typeof parsed.autoUpdate === "boolean" ? parsed.autoUpdate : defaults.autoUpdate,
       maxStepsByEffort: normalizeStepsMap(parsed.maxStepsByEffort),
       timeoutSecByEffort: normalizeTimeoutMap(parsed.timeoutSecByEffort),
       antigravityCodeEdit: {
@@ -435,6 +438,7 @@ export function savePluginConfig(patch = {}, configPath = CONFIG_PATH) {
     defaultModel: current.defaultModel,
     reasoningEffort: current.reasoningEffort,
     allowUnrestricted: current.allowUnrestricted,
+    autoUpdate: current.autoUpdate,
     maxStepsByEffort: { ...current.maxStepsByEffort },
     timeoutSecByEffort: { ...current.timeoutSecByEffort },
     antigravityCodeEdit: { ...current.antigravityCodeEdit },
@@ -463,6 +467,11 @@ export function savePluginConfig(patch = {}, configPath = CONFIG_PATH) {
   }
   if (Object.prototype.hasOwnProperty.call(patch, "allowUnrestricted")) {
     merged.allowUnrestricted = patch.allowUnrestricted === true;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, "autoUpdate")) {
+    if (typeof patch.autoUpdate === "boolean") {
+      merged.autoUpdate = patch.autoUpdate;
+    }
   }
   if (Object.prototype.hasOwnProperty.call(patch, "maxStepsByEffort")) {
     merged.maxStepsByEffort = normalizeStepsMap(
@@ -538,6 +547,7 @@ const MODEL_PROFILE_FIELDS = [
   "timeoutSecByEffort",
   "antigravityCodeEdit",
   "allowUnrestricted",
+  "autoUpdate",
   "customProviders",
 ];
 
@@ -657,6 +667,7 @@ export function exportShareableModelConfig(pluginCfg = loadPluginConfig()) {
       mode: normalizeAntigravityMode(cfg.antigravityCodeEdit?.mode, "ask"),
     },
     allowUnrestricted: cfg.allowUnrestricted === true,
+    autoUpdate: cfg.autoUpdate !== false,
     customProviders: sanitizeShareableCustomProviders(cfg.customProviders),
   };
 }
@@ -732,6 +743,11 @@ export function importShareableModelConfig(
   if (Object.prototype.hasOwnProperty.call(rawProfile, "allowUnrestricted")) {
     if (typeof rawProfile.allowUnrestricted === "boolean") {
       patch.allowUnrestricted = rawProfile.allowUnrestricted;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(rawProfile, "autoUpdate")) {
+    if (typeof rawProfile.autoUpdate === "boolean") {
+      patch.autoUpdate = rawProfile.autoUpdate;
     }
   }
   if (Object.prototype.hasOwnProperty.call(rawProfile, "customProviders")) {

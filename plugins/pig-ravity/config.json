@@ -3,6 +3,7 @@
   "defaultModel": "",
   "reasoningEffort": "low",
   "allowUnrestricted": false,
+  "autoUpdate": true,
   "maxStepsByEffort": {
     "low": 12,
     "high": 20,
