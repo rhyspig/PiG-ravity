@@ -2060,24 +2060,24 @@ await test("exportShareableModelConfig exports model-only profile and strips sec
     const profile = exportShareableModelConfig(savedCfg);
     assert.equal(profile.schema, MODEL_PROFILE_SCHEMA);
     assert.deepEqual(Object.keys(profile).sort(), [
+      "allowUnrestricted",
+      "antigravityCodeEdit",
       "customProviders",
       "defaultModel",
       "defaultProvider",
+      "maxStepsByEffort",
       "reasoningEffort",
       "schema",
+      "timeoutSecByEffort",
     ]);
     assert.equal(profile.defaultProvider, "my-prov");
     assert.equal(profile.defaultModel, "m1");
     assert.equal(profile.reasoningEffort, "high");
-    for (const forbidden of [
-      "apiKey",
-      "credentials",
-      "headers",
-      "antigravityCodeEdit",
-      "allowUnrestricted",
-      "maxStepsByEffort",
-      "timeoutSecByEffort",
-    ]) {
+    assert.equal(profile.allowUnrestricted, true);
+    assert.deepEqual(profile.antigravityCodeEdit, { mode: "strict" });
+    assert.deepEqual(profile.maxStepsByEffort, { low: 7, high: 21, max: 31 });
+    assert.deepEqual(profile.timeoutSecByEffort, { low: 40, high: 80, max: 120 });
+    for (const forbidden of ["apiKey", "credentials", "headers"]) {
       assert.equal(Object.prototype.hasOwnProperty.call(profile, forbidden), false);
     }
     const provider = profile.customProviders["my-prov"];
@@ -2183,10 +2183,13 @@ await test("exportShareableModelConfig exports model-only profile and strips sec
       rawProfile.customProviders["raw-prov"].baseUrl,
       "https://raw.example.com/anthropic"
     );
-    assert.equal(Object.prototype.hasOwnProperty.call(rawProfile, "allowUnrestricted"), false);
-    assert.equal(Object.prototype.hasOwnProperty.call(rawProfile, "antigravityCodeEdit"), false);
-    assert.equal(Object.prototype.hasOwnProperty.call(rawProfile, "maxStepsByEffort"), false);
-    assert.equal(Object.prototype.hasOwnProperty.call(rawProfile, "timeoutSecByEffort"), false);
+    assert.equal(rawProfile.allowUnrestricted, true);
+    assert.deepEqual(rawProfile.antigravityCodeEdit, { mode: "allow" });
+    assert.deepEqual(rawProfile.maxStepsByEffort, { low: 1, high: 2, max: 3 });
+    assert.deepEqual(rawProfile.timeoutSecByEffort, { low: 10, high: 20, max: 30 });
+    assert.equal(Object.prototype.hasOwnProperty.call(rawProfile, "apiKey"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(rawProfile, "credentials"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(rawProfile, "headers"), false);
   } finally {
     rmDir(tmp);
   }
@@ -2225,8 +2228,8 @@ await test("importShareableModelConfig imports model config while preserving rec
       defaultModel: "imported-model",
       reasoningEffort: "high",
       allowUnrestricted: false,
-      maxStepsByEffort: { low: 100, high: 100, max: 100 },
-      timeoutSecByEffort: { low: 3600, high: 3600, max: 3600 },
+      maxStepsByEffort: { low: 999, high: 100, max: 0 },
+      timeoutSecByEffort: { low: 5, high: 99999, max: 3600 },
       antigravityCodeEdit: { mode: "allow" },
       apiKey: "sk-incoming-secret",
       headers: { Authorization: "Bearer incoming-header-secret" },
@@ -2247,10 +2250,10 @@ await test("importShareableModelConfig imports model config while preserving rec
     assert.equal(merged.defaultProvider, "imported-prov");
     assert.equal(merged.defaultModel, "imported-model");
     assert.equal(merged.reasoningEffort, "high");
-    assert.equal(merged.allowUnrestricted, true);
-    assert.equal(merged.antigravityCodeEdit.mode, "strict");
-    assert.deepEqual(merged.maxStepsByEffort, { low: 7, high: 17, max: 27 });
-    assert.deepEqual(merged.timeoutSecByEffort, { low: 33, high: 66, max: 99 });
+    assert.equal(merged.allowUnrestricted, false);
+    assert.equal(merged.antigravityCodeEdit.mode, "allow");
+    assert.deepEqual(merged.maxStepsByEffort, { low: 100, high: 100, max: 1 });
+    assert.deepEqual(merged.timeoutSecByEffort, { low: 10, high: 3600, max: 3600 });
     assert.ok(merged.customProviders["keep-prov"], "existing custom provider must be preserved");
     assert.ok(merged.customProviders["imported-prov"], "imported custom provider missing");
     assert.equal(
@@ -2281,10 +2284,10 @@ await test("importShareableModelConfig imports model config while preserving rec
       );
     }
     const persisted = JSON.parse(persistedText);
-    assert.equal(persisted.allowUnrestricted, true);
-    assert.equal(persisted.antigravityCodeEdit.mode, "strict");
-    assert.equal(persisted.maxStepsByEffort.low, 7);
-    assert.equal(persisted.timeoutSecByEffort.max, 99);
+    assert.equal(persisted.allowUnrestricted, false);
+    assert.equal(persisted.antigravityCodeEdit.mode, "allow");
+    assert.equal(persisted.maxStepsByEffort.low, 100);
+    assert.equal(persisted.timeoutSecByEffort.max, 3600);
     assert.equal(getStoredApiKey("keep-prov", stateRoot), "sk-receiver-secret");
 
     const replaced = importShareableModelConfig(
@@ -2302,6 +2305,21 @@ await test("importShareableModelConfig imports model config while preserving rec
       { replaceCustomProviders: true }
     );
     assert.deepEqual(Object.keys(replaced.customProviders), ["only-prov"]);
+    assert.equal(replaced.allowUnrestricted, false);
+    assert.equal(replaced.antigravityCodeEdit.mode, "allow");
+
+    const partial = importShareableModelConfig(
+      {
+        schema: MODEL_PROFILE_SCHEMA,
+        maxStepsByEffort: { high: 55 },
+        allowUnrestricted: "yes",
+      },
+      cfgPath
+    );
+    assert.deepEqual(partial.maxStepsByEffort, { low: 100, high: 55, max: 1 });
+    assert.deepEqual(partial.timeoutSecByEffort, { low: 10, high: 3600, max: 3600 });
+    assert.equal(partial.allowUnrestricted, false);
+    assert.equal(getStoredApiKey("keep-prov", stateRoot), "sk-receiver-secret");
 
     assert.throws(() => importShareableModelConfig(null, cfgPath), /must be an object/);
     assert.throws(() => importShareableModelConfig({}, cfgPath), /at least one of/);
@@ -2361,8 +2379,12 @@ await test("executeToolCall exposes shareableModelConfig and imports modelProfil
     assert.equal(shareable.schema, MODEL_PROFILE_SCHEMA);
     assert.equal(shareable.defaultProvider, "openai");
     assert.equal(shareable.defaultModel, "gpt-4o");
-    assert.equal(Object.prototype.hasOwnProperty.call(shareable, "allowUnrestricted"), false);
-    assert.equal(Object.prototype.hasOwnProperty.call(shareable, "antigravityCodeEdit"), false);
+    assert.equal(shareable.allowUnrestricted, true);
+    assert.deepEqual(shareable.antigravityCodeEdit, { mode: "strict" });
+    assert.deepEqual(shareable.maxStepsByEffort, { low: 12, high: 20, max: 30 });
+    assert.deepEqual(shareable.timeoutSecByEffort, { low: 300, high: 600, max: 900 });
+    assert.equal(Object.prototype.hasOwnProperty.call(shareable, "apiKey"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(shareable, "headers"), false);
 
     const profile = {
       schema: MODEL_PROFILE_SCHEMA,
@@ -2370,6 +2392,8 @@ await test("executeToolCall exposes shareableModelConfig and imports modelProfil
       defaultModel: "e2e-model",
       reasoningEffort: "high",
       allowUnrestricted: false,
+      maxStepsByEffort: { low: 9, high: 19, max: 29 },
+      timeoutSecByEffort: { low: 45, high: 90, max: 180 },
       antigravityCodeEdit: { mode: "allow" },
       customProviders: {
         "e2e-prov": {
@@ -2402,12 +2426,26 @@ await test("executeToolCall exposes shareableModelConfig and imports modelProfil
     assert.equal(sc.config.defaultProvider, "e2e-prov");
     assert.equal(sc.config.defaultModel, "e2e-model");
     assert.equal(sc.config.reasoningEffort, "high");
-    assert.equal(sc.config.allowUnrestricted, true);
-    assert.equal(sc.config.antigravityCodeEdit.mode, "strict");
+    assert.equal(sc.config.allowUnrestricted, false);
+    assert.equal(sc.config.antigravityCodeEdit.mode, "allow");
+    assert.deepEqual(sc.config.maxStepsByEffort, { low: 9, high: 19, max: 29 });
+    assert.deepEqual(sc.config.timeoutSecByEffort, { low: 45, high: 90, max: 180 });
     assert.ok(sc.config.customProviders["e2e-prov"]);
     assert.equal(sc.providers.length, 1);
     assert.equal(sc.shareableModelConfig.schema, MODEL_PROFILE_SCHEMA);
     assert.equal(sc.shareableModelConfig.defaultProvider, "e2e-prov");
+    assert.equal(sc.shareableModelConfig.allowUnrestricted, false);
+    assert.deepEqual(sc.shareableModelConfig.antigravityCodeEdit, { mode: "allow" });
+    assert.deepEqual(sc.shareableModelConfig.maxStepsByEffort, {
+      low: 9,
+      high: 19,
+      max: 29,
+    });
+    assert.deepEqual(sc.shareableModelConfig.timeoutSecByEffort, {
+      low: 45,
+      high: 90,
+      max: 180,
+    });
     const raw = fs.readFileSync(cfgPath, "utf8");
     assert.equal(raw.includes("sk-e2e-secret"), false);
     assert.equal(raw.includes("e2e-secret"), false);

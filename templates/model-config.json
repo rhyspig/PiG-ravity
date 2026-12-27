@@ -3,6 +3,20 @@
   "defaultProvider": "my-openai-compatible",
   "defaultModel": "gpt-4.1-mini",
   "reasoningEffort": "medium",
+  "maxStepsByEffort": {
+    "low": 12,
+    "high": 20,
+    "max": 30
+  },
+  "timeoutSecByEffort": {
+    "low": 300,
+    "high": 600,
+    "max": 900
+  },
+  "antigravityCodeEdit": {
+    "mode": "ask"
+  },
+  "allowUnrestricted": false,
   "customProviders": {
     "my-openai-compatible": {
       "name": "My OpenAI-Compatible Endpoint",

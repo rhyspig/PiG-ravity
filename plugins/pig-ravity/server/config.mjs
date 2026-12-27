@@ -534,6 +534,10 @@ const MODEL_PROFILE_FIELDS = [
   "defaultProvider",
   "defaultModel",
   "reasoningEffort",
+  "maxStepsByEffort",
+  "timeoutSecByEffort",
+  "antigravityCodeEdit",
+  "allowUnrestricted",
   "customProviders",
 ];
 
@@ -647,6 +651,12 @@ export function exportShareableModelConfig(pluginCfg = loadPluginConfig()) {
       cfg.reasoningEffort,
       DEFAULT_REASONING_EFFORT
     ),
+    maxStepsByEffort: normalizeStepsMap(cfg.maxStepsByEffort),
+    timeoutSecByEffort: normalizeTimeoutMap(cfg.timeoutSecByEffort),
+    antigravityCodeEdit: {
+      mode: normalizeAntigravityMode(cfg.antigravityCodeEdit?.mode, "ask"),
+    },
+    allowUnrestricted: cfg.allowUnrestricted === true,
     customProviders: sanitizeShareableCustomProviders(cfg.customProviders),
   };
 }
@@ -690,6 +700,38 @@ export function importShareableModelConfig(
   if (Object.prototype.hasOwnProperty.call(rawProfile, "reasoningEffort")) {
     if (typeof rawProfile.reasoningEffort === "string") {
       patch.reasoningEffort = rawProfile.reasoningEffort;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(rawProfile, "maxStepsByEffort")) {
+    if (isPlainObject(rawProfile.maxStepsByEffort)) {
+      const current = loadPluginConfig(configPath);
+      patch.maxStepsByEffort = normalizeStepsMap(
+        rawProfile.maxStepsByEffort,
+        current.maxStepsByEffort
+      );
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(rawProfile, "timeoutSecByEffort")) {
+    if (isPlainObject(rawProfile.timeoutSecByEffort)) {
+      const current = loadPluginConfig(configPath);
+      patch.timeoutSecByEffort = normalizeTimeoutMap(
+        rawProfile.timeoutSecByEffort,
+        current.timeoutSecByEffort
+      );
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(rawProfile, "antigravityCodeEdit")) {
+    if (isPlainObject(rawProfile.antigravityCodeEdit)) {
+      const modeRaw = rawProfile.antigravityCodeEdit.mode;
+      const mode = typeof modeRaw === "string" ? modeRaw.trim().toLowerCase() : "";
+      if (ANTIGRAVITY_CODE_EDIT_MODES.includes(mode)) {
+        patch.antigravityCodeEdit = { mode };
+      }
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(rawProfile, "allowUnrestricted")) {
+    if (typeof rawProfile.allowUnrestricted === "boolean") {
+      patch.allowUnrestricted = rawProfile.allowUnrestricted;
     }
   }
   if (Object.prototype.hasOwnProperty.call(rawProfile, "customProviders")) {

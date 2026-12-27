@@ -62,6 +62,7 @@ const state = {
   customForm: null,
   shareableModelConfig: null,
   profilePanel: null,
+  profilePanelHost: "provider",
   profileImportText: "",
   secretDraft: "",
   secretVisible: false,
@@ -1022,15 +1023,20 @@ function shareableProfile() {
     defaultProvider: cfg.defaultProvider || "",
     defaultModel: cfg.defaultModel || "",
     reasoningEffort: cfg.reasoningEffort || "low",
+    maxStepsByEffort: cfg.maxStepsByEffort || { ...DEFAULT_STEPS },
+    timeoutSecByEffort: cfg.timeoutSecByEffort || { ...DEFAULT_TIMEOUT },
+    antigravityCodeEdit: cfg.antigravityCodeEdit || { mode: "ask" },
+    allowUnrestricted: Boolean(cfg.allowUnrestricted),
     customProviders: cfg.customProviders || {},
   };
 }
 
-function profilePanelHtml() {
+function profilePanelHtml(host = "provider") {
+  if (state.profilePanelHost !== host) return "";
   if (state.profilePanel === "export") {
     const json = JSON.stringify(shareableProfile(), null, 2);
     return `<div class="subcard">
-      <div class="subcard-head"><span class="card-title">导出模型配置</span></div>
+      <div class="subcard-head"><span class="card-title">导出配置</span></div>
       <textarea id="profile-export-text" class="input mono profile-text" readonly rows="8" spellcheck="false">${esc(json)}</textarea>
       <div class="form-actions">
         <button type="button" class="btn btn-primary sm" data-action="profile-copy">复制</button>
@@ -1041,7 +1047,7 @@ function profilePanelHtml() {
   }
   if (state.profilePanel === "import") {
     return `<div class="subcard">
-      <div class="subcard-head"><span class="card-title">导入模型配置</span></div>
+      <div class="subcard-head"><span class="card-title">导入配置</span></div>
       <textarea id="profile-import-text" class="input mono profile-text" rows="8" placeholder="{ ... }" spellcheck="false">${esc(state.profileImportText)}</textarea>
       <input id="profile-file" type="file" accept=".json,application/json" hidden />
       <div class="form-actions">
@@ -1081,7 +1087,7 @@ function downloadProfile() {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = "pig-ravity-models.json";
+  a.download = "pig-ravity-config.json";
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -1153,11 +1159,11 @@ function configHtml() {
       <div class="card-head">
         <span class="card-title">供应商</span>
         <div class="head-actions">
-          <button type="button" class="btn btn-ghost sm" data-action="profile-export">导出</button>
-          <button type="button" class="btn btn-ghost sm" data-action="profile-import">导入</button>
+          <button type="button" class="btn btn-ghost sm" data-action="profile-export" data-host="provider">导出</button>
+          <button type="button" class="btn btn-ghost sm" data-action="profile-import" data-host="provider">导入</button>
         </div>
       </div>
-      ${profilePanelHtml()}
+      ${profilePanelHtml("provider")}
       <div class="split">
         <div class="pane-left">
           <div class="search-row">
@@ -1179,7 +1185,14 @@ function configHtml() {
       </div>
     </section>
     <section class="card">
-      <div class="card-head"><span class="card-title">执行</span></div>
+      <div class="card-head">
+        <span class="card-title">执行</span>
+        <div class="head-actions">
+          <button type="button" class="btn btn-ghost sm" data-action="profile-export" data-host="execution">导出</button>
+          <button type="button" class="btn btn-ghost sm" data-action="profile-import" data-host="execution">导入</button>
+        </div>
+      </div>
+      ${profilePanelHtml("execution")}
       <div class="setting-row">
         <span class="setting-label">思考强度</span>
         <div class="setting-controls">
@@ -1380,12 +1393,18 @@ function onMainClick(ev) {
     return;
   }
   if (action === "profile-export") {
-    state.profilePanel = state.profilePanel === "export" ? null : "export";
+    const host = el.dataset.host || "provider";
+    state.profilePanel =
+      state.profilePanel === "export" && state.profilePanelHost === host ? null : "export";
+    state.profilePanelHost = host;
     rerenderConfig();
     return;
   }
   if (action === "profile-import") {
-    state.profilePanel = state.profilePanel === "import" ? null : "import";
+    const host = el.dataset.host || "provider";
+    state.profilePanel =
+      state.profilePanel === "import" && state.profilePanelHost === host ? null : "import";
+    state.profilePanelHost = host;
     rerenderConfig();
     return;
   }
