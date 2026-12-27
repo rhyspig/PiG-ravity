@@ -66,6 +66,8 @@ export const LEGACY_ENV_ALIASES = {
   google: ["GOOGLE_API_KEY"],
 };
 
+export const MODEL_PROFILE_SCHEMA = "pig-ravity.model-profile/v1";
+
 const CUSTOM_API_FACTORIES = {
   "openai-completions": openAICompletionsApi,
   "openai-responses": openAIResponsesApi,
@@ -526,6 +528,191 @@ export function savePluginConfig(patch = {}, configPath = CONFIG_PATH) {
   }
 
   return loadPluginConfig(configPath);
+}
+
+const MODEL_PROFILE_FIELDS = [
+  "defaultProvider",
+  "defaultModel",
+  "reasoningEffort",
+  "customProviders",
+];
+
+const SHAREABLE_MODEL_FIELDS = [
+  "id",
+  "name",
+  "reasoning",
+  "input",
+  "contextWindow",
+  "maxTokens",
+  "cost",
+  "compat",
+  "thinkingLevelMap",
+];
+
+const SENSITIVE_FIELD_RE =
+  /^(?:api[-_]?key|apikey|key|token|access[-_]?token|refresh[-_]?token|secret|client[-_]?secret|authorization|headers|password|credentials?)$/i;
+
+function stripSensitiveFields(value) {
+  if (Array.isArray(value)) return value.map(stripSensitiveFields);
+  if (!isPlainObject(value)) return value;
+  const out = {};
+  for (const [key, val] of Object.entries(value)) {
+    if (SENSITIVE_FIELD_RE.test(key)) continue;
+    out[key] = stripSensitiveFields(val);
+  }
+  return out;
+}
+
+function stripUrlCredentials(rawUrl) {
+  const raw = typeof rawUrl === "string" ? rawUrl.trim() : "";
+  if (!raw) return "";
+  try {
+    const parsed = new URL(raw);
+    if (!parsed.username && !parsed.password) return raw;
+    parsed.username = "";
+    parsed.password = "";
+    return parsed.toString();
+  } catch {
+    return "";
+  }
+}
+
+function sanitizeShareableModel(rawModel) {
+  if (!isPlainObject(rawModel)) return null;
+  const out = {};
+  for (const field of SHAREABLE_MODEL_FIELDS) {
+    if (!Object.prototype.hasOwnProperty.call(rawModel, field)) continue;
+    const val = rawModel[field];
+    if (val === undefined) continue;
+    out[field] = stripSensitiveFields(val);
+  }
+  return out;
+}
+
+function sanitizeShareableProvider(rawEntry) {
+  if (!isPlainObject(rawEntry)) return null;
+  const out = {};
+  if (typeof rawEntry.name === "string" && rawEntry.name.trim()) {
+    out.name = rawEntry.name.trim();
+  }
+  if (typeof rawEntry.api === "string" && rawEntry.api.trim()) {
+    out.api = rawEntry.api.trim();
+  }
+  const baseUrl = stripUrlCredentials(rawEntry.baseUrl);
+  if (baseUrl) out.baseUrl = baseUrl;
+  if (typeof rawEntry.apiKeyEnv === "string" && rawEntry.apiKeyEnv.trim()) {
+    out.apiKeyEnv = rawEntry.apiKeyEnv.trim();
+  }
+  if (isPlainObject(rawEntry.compat)) {
+    out.compat = stripSensitiveFields(rawEntry.compat);
+  }
+  if (Array.isArray(rawEntry.models)) {
+    out.models = rawEntry.models
+      .map(sanitizeShareableModel)
+      .filter((m) => m && typeof m.id === "string" && m.id.trim());
+  }
+  return out;
+}
+
+function sanitizeShareableCustomProviders(rawProviders) {
+  const out = {};
+  if (!isPlainObject(rawProviders)) return out;
+  for (const [rawId, rawEntry] of Object.entries(rawProviders)) {
+    const id = typeof rawId === "string" ? rawId.trim() : "";
+    if (!id) continue;
+    const provider = sanitizeShareableProvider(rawEntry);
+    if (!provider) continue;
+    out[id] = provider;
+  }
+  return out;
+}
+
+function assertValidProfileSchema(rawProfile) {
+  if (!Object.prototype.hasOwnProperty.call(rawProfile, "schema")) return;
+  const schema = rawProfile.schema;
+  if (typeof schema !== "string" || !/^pig-ravity\.model-profile\/v\d+$/.test(schema.trim())) {
+    throw new Error(`unsupported model profile schema: ${String(schema)}`);
+  }
+}
+
+export function exportShareableModelConfig(pluginCfg = loadPluginConfig()) {
+  const cfg = isPlainObject(pluginCfg) ? pluginCfg : {};
+  return {
+    schema: MODEL_PROFILE_SCHEMA,
+    defaultProvider:
+      typeof cfg.defaultProvider === "string" ? cfg.defaultProvider.trim() : "",
+    defaultModel:
+      typeof cfg.defaultModel === "string" ? cfg.defaultModel.trim() : "",
+    reasoningEffort: normalizeReasoningEffort(
+      cfg.reasoningEffort,
+      DEFAULT_REASONING_EFFORT
+    ),
+    customProviders: sanitizeShareableCustomProviders(cfg.customProviders),
+  };
+}
+
+export function importShareableModelConfig(
+  rawProfile,
+  configPath = CONFIG_PATH,
+  { replaceCustomProviders = false } = {}
+) {
+  if (!isPlainObject(rawProfile)) {
+    throw new Error("model profile must be an object");
+  }
+  assertValidProfileSchema(rawProfile);
+
+  const hasField = MODEL_PROFILE_FIELDS.some(
+    (key) =>
+      Object.prototype.hasOwnProperty.call(rawProfile, key) &&
+      rawProfile[key] !== undefined
+  );
+  if (!hasField) {
+    throw new Error(
+      `model profile must include at least one of: ${MODEL_PROFILE_FIELDS.join(", ")}`
+    );
+  }
+
+  const patch = {};
+  if (Object.prototype.hasOwnProperty.call(rawProfile, "defaultProvider")) {
+    if (typeof rawProfile.defaultProvider === "string") {
+      patch.defaultProvider = rawProfile.defaultProvider.trim();
+    } else if (rawProfile.defaultProvider === null) {
+      patch.defaultProvider = "";
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(rawProfile, "defaultModel")) {
+    if (typeof rawProfile.defaultModel === "string") {
+      patch.defaultModel = rawProfile.defaultModel.trim();
+    } else if (rawProfile.defaultModel === null) {
+      patch.defaultModel = "";
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(rawProfile, "reasoningEffort")) {
+    if (typeof rawProfile.reasoningEffort === "string") {
+      patch.reasoningEffort = rawProfile.reasoningEffort;
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(rawProfile, "customProviders")) {
+    if (!isPlainObject(rawProfile.customProviders)) {
+      throw new Error("model profile customProviders must be an object");
+    }
+    const sanitized = sanitizeShareableCustomProviders(rawProfile.customProviders);
+    if (replaceCustomProviders) {
+      const current = loadPluginConfig(configPath);
+      const replacement = {};
+      for (const id of Object.keys(current.customProviders || {})) {
+        replacement[id] = null;
+      }
+      for (const [id, entry] of Object.entries(sanitized)) {
+        replacement[id] = entry;
+      }
+      patch.customProviders = replacement;
+    } else {
+      patch.customProviders = sanitized;
+    }
+  }
+
+  return savePluginConfig(patch, configPath);
 }
 
 const WINDOWS_ENV_TTL_MS = 30000;

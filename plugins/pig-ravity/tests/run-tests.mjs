@@ -7,7 +7,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  MODEL_PROFILE_SCHEMA,
+  exportShareableModelConfig,
   getFullProviderCatalog,
+  importShareableModelConfig,
   loadPluginConfig,
   rankRecommendedModels,
   resolvePiModel,
@@ -2010,7 +2013,413 @@ await test("executeToolCall: pig_dashboard, pig_ui_get_state, pig_ui_save_config
 });
 
 // ===========================================================================
-// 8. Logger & shared config merge script
+// 8. Shareable model profile (export / import)
+// ===========================================================================
+
+await test("exportShareableModelConfig exports model-only profile and strips secrets", () => {
+  const tmp = mkTmp("pig-profile-export-");
+  try {
+    const cfgPath = path.join(tmp, "config.json");
+    const savedCfg = savePluginConfig(
+      {
+        defaultProvider: "my-prov",
+        defaultModel: "m1",
+        reasoningEffort: "high",
+        allowUnrestricted: true,
+        maxStepsByEffort: { low: 7, high: 21, max: 31 },
+        timeoutSecByEffort: { low: 40, high: 80, max: 120 },
+        antigravityCodeEdit: { mode: "strict" },
+        customProviders: {
+          "my-prov": {
+            name: "My Provider",
+            baseUrl: "https://user:supersecret@api.example.com/v1",
+            api: "openai-completions",
+            apiKeyEnv: "MY_PROVIDER_API_KEY",
+            headers: {
+              Authorization: "Bearer secret-header-token",
+              "X-Custom-Key": "abc123",
+            },
+            apiKey: "sk-provider-secret",
+            models: [
+              {
+                id: "m1",
+                name: "Model 1",
+                reasoning: true,
+                input: ["text"],
+                contextWindow: 64000,
+                maxTokens: 4096,
+                cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+              },
+            ],
+          },
+        },
+      },
+      cfgPath
+    );
+
+    const profile = exportShareableModelConfig(savedCfg);
+    assert.equal(profile.schema, MODEL_PROFILE_SCHEMA);
+    assert.deepEqual(Object.keys(profile).sort(), [
+      "customProviders",
+      "defaultModel",
+      "defaultProvider",
+      "reasoningEffort",
+      "schema",
+    ]);
+    assert.equal(profile.defaultProvider, "my-prov");
+    assert.equal(profile.defaultModel, "m1");
+    assert.equal(profile.reasoningEffort, "high");
+    for (const forbidden of [
+      "apiKey",
+      "credentials",
+      "headers",
+      "antigravityCodeEdit",
+      "allowUnrestricted",
+      "maxStepsByEffort",
+      "timeoutSecByEffort",
+    ]) {
+      assert.equal(Object.prototype.hasOwnProperty.call(profile, forbidden), false);
+    }
+    const provider = profile.customProviders["my-prov"];
+    assert.equal(provider.baseUrl, "https://api.example.com/v1");
+    assert.equal(provider.apiKeyEnv, "MY_PROVIDER_API_KEY");
+    assert.equal(Object.prototype.hasOwnProperty.call(provider, "headers"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(provider, "apiKey"), false);
+    const serialized = JSON.stringify(profile);
+    for (const secret of [
+      "sk-provider-secret",
+      "supersecret",
+      "secret-header-token",
+      "abc123",
+      "Authorization",
+      "Bearer",
+    ]) {
+      assert.equal(serialized.includes(secret), false, `exported profile leaked ${secret}`);
+    }
+    assert.deepEqual(Object.keys(provider.models[0]).sort(), [
+      "compat",
+      "contextWindow",
+      "cost",
+      "id",
+      "input",
+      "maxTokens",
+      "name",
+      "reasoning",
+    ]);
+
+    // Raw plugin config object with extra nested sensitive fields is sanitized too.
+    const rawProfile = exportShareableModelConfig({
+      defaultProvider: "raw-prov",
+      defaultModel: "raw-model",
+      reasoningEffort: "max",
+      allowUnrestricted: true,
+      antigravityCodeEdit: { mode: "allow" },
+      maxStepsByEffort: { low: 1, high: 2, max: 3 },
+      timeoutSecByEffort: { low: 10, high: 20, max: 30 },
+      apiKey: "sk-top-level-secret",
+      credentials: { apiKey: "sk-cred-secret" },
+      headers: { Authorization: "Bearer top-secret" },
+      customProviders: {
+        "raw-prov": {
+          name: "Raw Provider",
+          api: "anthropic-messages",
+          baseUrl: "https://token-user:token-pass@raw.example.com/anthropic",
+          apiKey: "sk-raw-secret",
+          key: "raw-key-secret",
+          token: "raw-token-secret",
+          secret: "raw-other-secret",
+          headers: {
+            Authorization: "Bearer raw-header-secret",
+            "x-api-key": "raw-x-key",
+          },
+          compat: {
+            supportsStore: true,
+            apiKey: "sk-compat-secret",
+            headers: { Authorization: "x" },
+          },
+          models: [
+            {
+              id: "raw-model",
+              name: "Raw Model",
+              reasoning: false,
+              input: ["text", "image"],
+              contextWindow: 200000,
+              maxTokens: 8192,
+              cost: { input: 3, output: 15, cacheRead: 0, cacheWrite: 0 },
+              compat: { supportsReasoning: true, token: "model-token-secret" },
+              thinkingLevelMap: { high: "high" },
+              apiKey: "sk-model-secret",
+              headers: { Authorization: "Bearer model-header-secret" },
+            },
+          ],
+        },
+      },
+    });
+    const rawSerialized = JSON.stringify(rawProfile);
+    for (const secret of [
+      "sk-top-level-secret",
+      "sk-cred-secret",
+      "top-secret",
+      "token-user",
+      "token-pass",
+      "sk-raw-secret",
+      "raw-key-secret",
+      "raw-token-secret",
+      "raw-other-secret",
+      "raw-header-secret",
+      "raw-x-key",
+      "sk-compat-secret",
+      "model-token-secret",
+      "sk-model-secret",
+      "model-header-secret",
+    ]) {
+      assert.equal(
+        rawSerialized.includes(secret),
+        false,
+        `raw exported profile leaked ${secret}`
+      );
+    }
+    assert.equal(
+      rawProfile.customProviders["raw-prov"].baseUrl,
+      "https://raw.example.com/anthropic"
+    );
+    assert.equal(Object.prototype.hasOwnProperty.call(rawProfile, "allowUnrestricted"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(rawProfile, "antigravityCodeEdit"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(rawProfile, "maxStepsByEffort"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(rawProfile, "timeoutSecByEffort"), false);
+  } finally {
+    rmDir(tmp);
+  }
+});
+
+await test("importShareableModelConfig imports model config while preserving receiver security, limits, merge and credentials", () => {
+  const tmp = mkTmp("pig-profile-import-");
+  const stateRoot = mkTmp("pig-profile-import-state-");
+  try {
+    const cfgPath = path.join(tmp, "config.json");
+    savePluginConfig(
+      {
+        defaultProvider: "keep-prov",
+        defaultModel: "keep-model",
+        reasoningEffort: "low",
+        allowUnrestricted: true,
+        maxStepsByEffort: { low: 7, high: 17, max: 27 },
+        timeoutSecByEffort: { low: 33, high: 66, max: 99 },
+        antigravityCodeEdit: { mode: "strict" },
+        customProviders: {
+          "keep-prov": {
+            name: "Keep Provider",
+            baseUrl: "https://keep.example.com/v1",
+            api: "openai-completions",
+            models: [{ id: "keep-model", name: "Keep Model" }],
+          },
+        },
+      },
+      cfgPath
+    );
+    setStoredApiKey("keep-prov", "sk-receiver-secret", stateRoot);
+
+    const incoming = {
+      schema: MODEL_PROFILE_SCHEMA,
+      defaultProvider: "imported-prov",
+      defaultModel: "imported-model",
+      reasoningEffort: "high",
+      allowUnrestricted: false,
+      maxStepsByEffort: { low: 100, high: 100, max: 100 },
+      timeoutSecByEffort: { low: 3600, high: 3600, max: 3600 },
+      antigravityCodeEdit: { mode: "allow" },
+      apiKey: "sk-incoming-secret",
+      headers: { Authorization: "Bearer incoming-header-secret" },
+      customProviders: {
+        "imported-prov": {
+          name: "Imported Provider",
+          baseUrl: "https://user:pass@imported.example.com/v1",
+          api: "openai-completions",
+          apiKeyEnv: "IMPORTED_PROVIDER_API_KEY",
+          headers: { Authorization: "Bearer incoming-provider-secret" },
+          apiKey: "sk-incoming-provider-secret",
+          models: [{ id: "imported-model", name: "Imported Model", contextWindow: 32000 }],
+        },
+      },
+    };
+
+    const merged = importShareableModelConfig(incoming, cfgPath);
+    assert.equal(merged.defaultProvider, "imported-prov");
+    assert.equal(merged.defaultModel, "imported-model");
+    assert.equal(merged.reasoningEffort, "high");
+    assert.equal(merged.allowUnrestricted, true);
+    assert.equal(merged.antigravityCodeEdit.mode, "strict");
+    assert.deepEqual(merged.maxStepsByEffort, { low: 7, high: 17, max: 27 });
+    assert.deepEqual(merged.timeoutSecByEffort, { low: 33, high: 66, max: 99 });
+    assert.ok(merged.customProviders["keep-prov"], "existing custom provider must be preserved");
+    assert.ok(merged.customProviders["imported-prov"], "imported custom provider missing");
+    assert.equal(
+      merged.customProviders["imported-prov"].baseUrl,
+      "https://imported.example.com/v1"
+    );
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(merged.customProviders["imported-prov"], "headers"),
+      false
+    );
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(merged.customProviders["imported-prov"], "apiKey"),
+      false
+    );
+
+    const persistedText = fs.readFileSync(cfgPath, "utf8");
+    for (const secret of [
+      "sk-incoming-secret",
+      "incoming-header-secret",
+      "incoming-provider-secret",
+      "sk-incoming-provider-secret",
+      "user:pass",
+    ]) {
+      assert.equal(
+        persistedText.includes(secret),
+        false,
+        `persisted config leaked ${secret}`
+      );
+    }
+    const persisted = JSON.parse(persistedText);
+    assert.equal(persisted.allowUnrestricted, true);
+    assert.equal(persisted.antigravityCodeEdit.mode, "strict");
+    assert.equal(persisted.maxStepsByEffort.low, 7);
+    assert.equal(persisted.timeoutSecByEffort.max, 99);
+    assert.equal(getStoredApiKey("keep-prov", stateRoot), "sk-receiver-secret");
+
+    const replaced = importShareableModelConfig(
+      {
+        customProviders: {
+          "only-prov": {
+            name: "Only Provider",
+            baseUrl: "https://only.example.com/v1",
+            api: "openai-completions",
+            models: [{ id: "only-model" }],
+          },
+        },
+      },
+      cfgPath,
+      { replaceCustomProviders: true }
+    );
+    assert.deepEqual(Object.keys(replaced.customProviders), ["only-prov"]);
+
+    assert.throws(() => importShareableModelConfig(null, cfgPath), /must be an object/);
+    assert.throws(() => importShareableModelConfig({}, cfgPath), /at least one of/);
+    assert.throws(
+      () => importShareableModelConfig({ schema: 123, defaultProvider: "x" }, cfgPath),
+      /schema/
+    );
+    assert.throws(
+      () => importShareableModelConfig({ schema: "bogus", defaultProvider: "x" }, cfgPath),
+      /schema/
+    );
+  } finally {
+    rmDir(tmp);
+    rmDir(stateRoot);
+  }
+});
+
+await test("executeToolCall exposes shareableModelConfig and imports modelProfile end-to-end", async () => {
+  const tmp = mkTmp("pig-profile-tool-");
+  const stateRoot = mkTmp("pig-profile-tool-state-");
+  try {
+    const cfgPath = path.join(tmp, "config.json");
+    const initialSave = await executeToolCall(
+      "pig_ui_save_config",
+      {
+        defaultProvider: "openai",
+        defaultModel: "gpt-4o",
+        allowUnrestricted: true,
+        antigravityCodeEdit: { mode: "strict" },
+      },
+      {
+        stateRoot,
+        configPath: cfgPath,
+        logger: silentLogger,
+        deps: { getFullProviderCatalog: async () => [{ id: "openai" }] },
+      }
+    );
+    assert.equal(initialSave.structuredContent.saved, true);
+    assert.equal(
+      initialSave.structuredContent.shareableModelConfig.schema,
+      MODEL_PROFILE_SCHEMA
+    );
+
+    const stateRes = await executeToolCall(
+      "pig_ui_get_state",
+      { range: "30d", includeCatalog: false },
+      {
+        stateRoot,
+        configPath: cfgPath,
+        logger: silentLogger,
+        deps: { getFullProviderCatalog: async () => [] },
+      }
+    );
+    assert.equal(stateRes.isError, undefined);
+    const shareable = stateRes.structuredContent.shareableModelConfig;
+    assert.ok(shareable, "pig_ui_get_state must return shareableModelConfig");
+    assert.equal(shareable.schema, MODEL_PROFILE_SCHEMA);
+    assert.equal(shareable.defaultProvider, "openai");
+    assert.equal(shareable.defaultModel, "gpt-4o");
+    assert.equal(Object.prototype.hasOwnProperty.call(shareable, "allowUnrestricted"), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(shareable, "antigravityCodeEdit"), false);
+
+    const profile = {
+      schema: MODEL_PROFILE_SCHEMA,
+      defaultProvider: "e2e-prov",
+      defaultModel: "e2e-model",
+      reasoningEffort: "high",
+      allowUnrestricted: false,
+      antigravityCodeEdit: { mode: "allow" },
+      customProviders: {
+        "e2e-prov": {
+          name: "E2E Provider",
+          baseUrl: "https://user:pass@e2e.example.com/v1",
+          api: "openai-completions",
+          apiKey: "sk-e2e-secret",
+          headers: { Authorization: "Bearer e2e-secret" },
+          models: [{ id: "e2e-model", name: "E2E Model" }],
+        },
+      },
+    };
+    assert.equal(validateToolArgs("pig_ui_save_config", { modelProfile: profile }), null);
+    const badProfile = validateToolArgs("pig_ui_save_config", { modelProfile: "nope" });
+    assert.ok(badProfile?.isError);
+
+    const importRes = await executeToolCall(
+      "pig_ui_save_config",
+      { modelProfile: profile },
+      {
+        stateRoot,
+        configPath: cfgPath,
+        logger: silentLogger,
+        deps: { getFullProviderCatalog: async () => [{ id: "e2e-prov" }] },
+      }
+    );
+    assert.equal(importRes.isError, undefined);
+    const sc = importRes.structuredContent;
+    assert.equal(sc.saved, true);
+    assert.equal(sc.config.defaultProvider, "e2e-prov");
+    assert.equal(sc.config.defaultModel, "e2e-model");
+    assert.equal(sc.config.reasoningEffort, "high");
+    assert.equal(sc.config.allowUnrestricted, true);
+    assert.equal(sc.config.antigravityCodeEdit.mode, "strict");
+    assert.ok(sc.config.customProviders["e2e-prov"]);
+    assert.equal(sc.providers.length, 1);
+    assert.equal(sc.shareableModelConfig.schema, MODEL_PROFILE_SCHEMA);
+    assert.equal(sc.shareableModelConfig.defaultProvider, "e2e-prov");
+    const raw = fs.readFileSync(cfgPath, "utf8");
+    assert.equal(raw.includes("sk-e2e-secret"), false);
+    assert.equal(raw.includes("e2e-secret"), false);
+    assert.equal(raw.includes("user:pass"), false);
+  } finally {
+    rmDir(tmp);
+    rmDir(stateRoot);
+  }
+});
+
+// ===========================================================================
+// 9. Logger & shared config merge script
 // ===========================================================================
 
 await test("Logger redacts secrets, rotates under size cap, and prunes old files", () => {

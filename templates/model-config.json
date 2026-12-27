@@ -1,0 +1,31 @@
+{
+  "schema": "pig-ravity.model-profile/v1",
+  "defaultProvider": "my-openai-compatible",
+  "defaultModel": "gpt-4.1-mini",
+  "reasoningEffort": "medium",
+  "customProviders": {
+    "my-openai-compatible": {
+      "name": "My OpenAI-Compatible Endpoint",
+      "api": "openai-completions",
+      "baseUrl": "https://api.example.com/v1",
+      "apiKeyEnv": "MY_OPENAI_API_KEY",
+      "compat": {},
+      "models": [
+        {
+          "id": "gpt-4.1-mini",
+          "name": "GPT-4.1 Mini",
+          "reasoning": true,
+          "input": ["text"],
+          "contextWindow": 128000,
+          "maxTokens": 16384,
+          "cost": {
+            "input": 0,
+            "output": 0,
+            "cacheRead": 0,
+            "cacheWrite": 0
+          }
+        }
+      ]
+    }
+  }
+}

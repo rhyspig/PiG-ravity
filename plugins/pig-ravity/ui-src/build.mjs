@@ -626,12 +626,14 @@ const html = `<!DOCTYPE html>
   .tag-icon { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 18px; color: var(--warn); }
   .tag-icon svg { width: 11px; height: 11px; }
 
-  .subcard { background: var(--bg0); border: 1px solid var(--border1); border-radius: 10px; padding: 11px 12px; }
+  .subcard { background: var(--bg0); border: 1px solid var(--border1); border-radius: 10px; padding: 11px 12px; min-width: 0; }
   .subcard-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+  .card > .subcard { margin-bottom: 10px; }
+  .profile-text { width: 100%; height: auto; min-height: 128px; padding: 8px; line-height: 1.5; font-family: var(--mono); font-size: 11px; resize: vertical; overflow: auto; }
   .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
   .field-label { font-size: 10px; color: var(--text3); letter-spacing: 0.02em; }
-  .form-actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 10px; }
+  .form-actions { display: flex; justify-content: flex-end; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
 
   .setting-row {
     display: grid;

@@ -60,6 +60,9 @@ const state = {
   providerSearch: "",
   modelSearch: "",
   customForm: null,
+  shareableModelConfig: null,
+  profilePanel: null,
+  profileImportText: "",
   secretDraft: "",
   secretVisible: false,
   testStates: {},
@@ -255,6 +258,9 @@ function applyStatePayload(payload) {
     if (payload.stats.range) state.range = payload.stats.range;
   }
   if (payload.config) state.config = payload.config;
+  if (payload.shareableModelConfig) {
+    state.shareableModelConfig = payload.shareableModelConfig;
+  }
   if (Array.isArray(payload.providers)) state.providers = payload.providers;
   syncSelection();
   deriveActiveStatus();
@@ -262,6 +268,9 @@ function applyStatePayload(payload) {
 
 function applyConfigData(data) {
   if (data?.config) state.config = data.config;
+  if (data?.shareableModelConfig) {
+    state.shareableModelConfig = data.shareableModelConfig;
+  }
   if (Array.isArray(data?.providers)) state.providers = data.providers;
   syncSelection();
   deriveActiveStatus();
@@ -1005,6 +1014,118 @@ function thinkingLevels() {
   return levels;
 }
 
+function shareableProfile() {
+  if (state.shareableModelConfig) return state.shareableModelConfig;
+  const cfg = state.config || {};
+  return {
+    schema: "pig-ravity.model-profile/v1",
+    defaultProvider: cfg.defaultProvider || "",
+    defaultModel: cfg.defaultModel || "",
+    reasoningEffort: cfg.reasoningEffort || "low",
+    customProviders: cfg.customProviders || {},
+  };
+}
+
+function profilePanelHtml() {
+  if (state.profilePanel === "export") {
+    const json = JSON.stringify(shareableProfile(), null, 2);
+    return `<div class="subcard">
+      <div class="subcard-head"><span class="card-title">导出模型配置</span></div>
+      <textarea id="profile-export-text" class="input mono profile-text" readonly rows="8" spellcheck="false">${esc(json)}</textarea>
+      <div class="form-actions">
+        <button type="button" class="btn btn-primary sm" data-action="profile-copy">复制</button>
+        <button type="button" class="btn sm" data-action="profile-download">下载</button>
+        <button type="button" class="btn btn-ghost sm" data-action="profile-close">关闭</button>
+      </div>
+    </div>`;
+  }
+  if (state.profilePanel === "import") {
+    return `<div class="subcard">
+      <div class="subcard-head"><span class="card-title">导入模型配置</span></div>
+      <textarea id="profile-import-text" class="input mono profile-text" rows="8" placeholder="{ ... }" spellcheck="false">${esc(state.profileImportText)}</textarea>
+      <input id="profile-file" type="file" accept=".json,application/json" hidden />
+      <div class="form-actions">
+        <button type="button" class="btn sm" data-action="profile-pick-file">选择文件</button>
+        <button type="button" class="btn btn-primary sm" data-action="profile-apply">应用</button>
+        <button type="button" class="btn btn-ghost sm" data-action="profile-close">关闭</button>
+      </div>
+    </div>`;
+  }
+  return "";
+}
+
+async function copyProfileText() {
+  const el = $("profile-export-text");
+  const text = el ? el.value : JSON.stringify(shareableProfile(), null, 2);
+  try {
+    await navigator.clipboard.writeText(text);
+    setToast("已复制", "ok");
+  } catch {
+    if (el) {
+      el.focus();
+      el.select();
+      el.setSelectionRange(0, el.value.length);
+    }
+    try {
+      document.execCommand("copy");
+      setToast("已复制", "ok");
+    } catch {
+      setToast("失败", "err");
+    }
+  }
+}
+
+function downloadProfile() {
+  const text = JSON.stringify(shareableProfile(), null, 2);
+  const blob = new Blob([`${text}\n`], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "pig-ravity-models.json";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+async function loadProfileFile(file) {
+  if (!file) return;
+  try {
+    const text = await file.text();
+    state.profileImportText = text;
+    const el = $("profile-import-text");
+    if (el) el.value = text;
+  } catch {
+    setToast("格式错误", "err");
+  }
+}
+
+async function applyImportedProfile() {
+  const el = $("profile-import-text");
+  if (el) state.profileImportText = el.value;
+  let parsed;
+  try {
+    parsed = JSON.parse(String(state.profileImportText || "").trim());
+  } catch {
+    setToast("格式错误", "err");
+    return;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    setToast("格式错误", "err");
+    return;
+  }
+  try {
+    const data = await callTool("pig_ui_save_config", { modelProfile: parsed });
+    applyConfigData(data);
+    state.profilePanel = null;
+    state.profileImportText = "";
+    renderAll();
+    setToast("已导入", "ok");
+  } catch {
+    setToast("失败", "err");
+  }
+}
+
 function configHtml() {
   const selected =
     Array.isArray(state.providers) && state.selectedProviderId
@@ -1029,7 +1150,14 @@ function configHtml() {
 
   return `<div class="view">
     <section class="card">
-      <div class="card-head"><span class="card-title">供应商</span></div>
+      <div class="card-head">
+        <span class="card-title">供应商</span>
+        <div class="head-actions">
+          <button type="button" class="btn btn-ghost sm" data-action="profile-export">导出</button>
+          <button type="button" class="btn btn-ghost sm" data-action="profile-import">导入</button>
+        </div>
+      </div>
+      ${profilePanelHtml()}
       <div class="split">
         <div class="pane-left">
           <div class="search-row">
@@ -1249,6 +1377,37 @@ function onMainClick(ev) {
   }
   if (action === "toggle-unrestricted") {
     saveConfigPatch({ allowUnrestricted: !state.config?.allowUnrestricted });
+    return;
+  }
+  if (action === "profile-export") {
+    state.profilePanel = state.profilePanel === "export" ? null : "export";
+    rerenderConfig();
+    return;
+  }
+  if (action === "profile-import") {
+    state.profilePanel = state.profilePanel === "import" ? null : "import";
+    rerenderConfig();
+    return;
+  }
+  if (action === "profile-close") {
+    state.profilePanel = null;
+    rerenderConfig();
+    return;
+  }
+  if (action === "profile-copy") {
+    copyProfileText();
+    return;
+  }
+  if (action === "profile-download") {
+    downloadProfile();
+    return;
+  }
+  if (action === "profile-pick-file") {
+    $("profile-file")?.click();
+    return;
+  }
+  if (action === "profile-apply") {
+    applyImportedProfile();
   }
 }
 
@@ -1274,6 +1433,10 @@ function onInput(ev) {
     state.secretDraft = target.value;
     return;
   }
+  if (target.id === "profile-import-text") {
+    state.profileImportText = target.value;
+    return;
+  }
   if (target.dataset && target.dataset.cf && state.customForm) {
     state.customForm[target.dataset.cf] = target.value;
   }
@@ -1281,6 +1444,12 @@ function onInput(ev) {
 
 function onChange(ev) {
   const target = ev.target;
+  if (target?.id === "profile-file") {
+    const file = target.files?.[0];
+    target.value = "";
+    loadProfileFile(file);
+    return;
+  }
   if (target?.dataset?.cf && state.customForm) {
     state.customForm[target.dataset.cf] = target.value;
   }

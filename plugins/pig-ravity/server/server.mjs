@@ -15,9 +15,11 @@ import {
   STATE_ROOT,
   VALID_REASONING_EFFORTS,
   discoverProviders,
+  exportShareableModelConfig,
   getFullProviderCatalog,
   getPiModels,
   getBuiltinProviderEnvMap,
+  importShareableModelConfig,
   loadPluginConfig,
   resolvePiModel,
   resolveProviderApiKey,
@@ -258,6 +260,11 @@ const TOOL_DEFINITIONS = [
         customProviders: {
           type: "object",
           description: "Custom OpenAI-compatible provider definitions keyed by provider id (null deletes).",
+        },
+        modelProfile: {
+          type: "object",
+          description:
+            "Shareable model-only profile (see templates/model-config.json). API keys, headers, security and limit settings are ignored.",
         },
       },
       additionalProperties: false,
@@ -617,7 +624,11 @@ export async function executeToolCall(
       const forceRefreshEnv = a.forceRefreshEnv === true;
       const pluginCfg = loadConfigFn(configPath);
       const stats = aggregateStatsFn(stateRoot, { range });
-      const payload = { stats, config: pluginCfg };
+      const payload = {
+        stats,
+        config: pluginCfg,
+        shareableModelConfig: exportShareableModelConfig(pluginCfg),
+      };
       if (includeCatalog) {
         payload.providers = await fullCatalogFn(pluginCfg, {
           stateRoot,
@@ -643,12 +654,23 @@ export async function executeToolCall(
     }
 
     if (name === "pig_ui_save_config") {
-      const patch = { ...a };
-      const saved = saveConfigFn(patch, configPath);
+      const { modelProfile, ...rest } = a;
+      const importProfileFn =
+        deps?.importShareableModelConfig || importShareableModelConfig;
+      let saved;
+      if (modelProfile !== undefined) {
+        saved = importProfileFn(modelProfile, configPath);
+        if (Object.keys(rest).length > 0) {
+          saved = saveConfigFn(rest, configPath);
+        }
+      } else {
+        saved = saveConfigFn(rest, configPath);
+      }
       const providers = await fullCatalogFn(saved, {
         stateRoot,
         forceRefreshEnv: true,
       });
+      const shareableModelConfig = exportShareableModelConfig(saved);
       activeLogger.info("tool.pig_ui_save_config", {
         defaultProvider: saved.defaultProvider || "",
         defaultModel: saved.defaultModel || "",
@@ -661,7 +683,7 @@ export async function executeToolCall(
             text: `PiG-ravity config saved: defaultProvider=${saved.defaultProvider || "(unset)"}, defaultModel=${saved.defaultModel || "(unset)"}, reasoningEffort=${saved.reasoningEffort || "(unset)"}.`,
           },
         ],
-        structuredContent: { saved: true, config: saved, providers },
+        structuredContent: { saved: true, config: saved, providers, shareableModelConfig },
       };
     }
 

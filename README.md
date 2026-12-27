@@ -73,6 +73,8 @@ chmod +x ./install.sh
 
 > API Key 独立存储在 `~/.gemini/config/plugins/pig-ravity/state/credentials.json`（不会写入 `config.json`），同时也会自动读取系统环境变量。
 
+支持在面板「配置」页点击 **导出 / 导入** 分享纯模型配置（自动剥离 API Key 与自定义认证头，参考 `templates/model-config.json`）。
+
 ---
 
 ## 核心能力一览
