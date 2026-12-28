@@ -21,10 +21,12 @@ import {
   getBuiltinProviderEnvMap,
   importShareableModelConfig,
   loadPluginConfig,
+  resolveFirstModelId,
   resolvePiModel,
   resolveProviderApiKey,
   savePluginConfig,
 } from "./config.mjs";
+import { isPlainObject } from "./fs-utils.mjs";
 import { setStoredApiKey, deleteStoredApiKey } from "./credentials.mjs";
 import { createLogger } from "./logger.mjs";
 import { generateRepoMap } from "./repo-map.mjs";
@@ -344,84 +346,78 @@ export function getToolDefinitions() {
   return TOOL_DEFINITIONS.slice();
 }
 
-function isPlainObject(value) {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
 function errorResult(text) {
   return { isError: true, content: [{ type: "text", text }] };
 }
 
+function describeType(value) {
+  return value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+}
+
 function validateValueAgainstSchema(schema, value, label, errors) {
-  if (!schema || typeof schema !== "object") return;
-
-  if (schema.type === "string") {
-    if (typeof value !== "string") {
-      errors.push(`${label} must be a string (got ${value === null ? "null" : typeof value})`);
+  switch (schema.type) {
+    case "string": {
+      if (typeof value !== "string") {
+        errors.push(`${label} must be a string (got ${describeType(value)})`);
+        return;
+      }
+      if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
+        errors.push(`${label} must be one of: ${schema.enum.join(", ")}`);
+      }
       return;
     }
-    if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
-      errors.push(`${label} must be one of: ${schema.enum.join(", ")}`);
-    }
-    return;
-  }
-
-  if (schema.type === "number") {
-    if (typeof value !== "number" || !Number.isFinite(value)) {
-      errors.push(`${label} must be a finite number (got ${value === null ? "null" : typeof value})`);
-    }
-    return;
-  }
-
-  if (schema.type === "boolean") {
-    if (typeof value !== "boolean") {
-      errors.push(`${label} must be a boolean (got ${value === null ? "null" : typeof value})`);
-    }
-    return;
-  }
-
-  if (schema.type === "array") {
-    if (!Array.isArray(value)) {
-      errors.push(`${label} must be an array (got ${value === null ? "null" : typeof value})`);
+    case "number": {
+      if (typeof value !== "number" || !Number.isFinite(value)) {
+        errors.push(`${label} must be a finite number (got ${describeType(value)})`);
+      }
       return;
     }
-    if (schema.items) {
-      value.forEach((item, index) => {
-        validateValueAgainstSchema(schema.items, item, `${label}[${index}]`, errors);
-      });
-    }
-    return;
-  }
-
-  if (schema.type === "object") {
-    if (!isPlainObject(value)) {
-      errors.push(`${label} must be an object (got ${value === null ? "null" : Array.isArray(value) ? "array" : typeof value})`);
+    case "boolean": {
+      if (typeof value !== "boolean") {
+        errors.push(`${label} must be a boolean (got ${describeType(value)})`);
+      }
       return;
     }
-    const props = isPlainObject(schema.properties) ? schema.properties : {};
-    if (Array.isArray(schema.required)) {
-      for (const req of schema.required) {
-        if (!Object.prototype.hasOwnProperty.call(value, req) || value[req] === undefined) {
-          errors.push(`${label}.${req} is required`);
+    case "array": {
+      if (!Array.isArray(value)) {
+        errors.push(`${label} must be an array (got ${describeType(value)})`);
+        return;
+      }
+      if (schema.items) {
+        value.forEach((item, index) => {
+          validateValueAgainstSchema(schema.items, item, `${label}[${index}]`, errors);
+        });
+      }
+      return;
+    }
+    case "object": {
+      if (!isPlainObject(value)) {
+        errors.push(`${label} must be an object (got ${describeType(value)})`);
+        return;
+      }
+      const props = isPlainObject(schema.properties) ? schema.properties : {};
+      if (Array.isArray(schema.required)) {
+        for (const req of schema.required) {
+          if (!Object.prototype.hasOwnProperty.call(value, req) || value[req] === undefined) {
+            errors.push(`${label}.${req} is required`);
+          }
         }
       }
-    }
-    if (schema.additionalProperties === false) {
-      for (const key of Object.keys(value)) {
-        if (!Object.prototype.hasOwnProperty.call(props, key)) {
-          errors.push(`${label}.${key} is not allowed`);
+      if (schema.additionalProperties === false) {
+        for (const key of Object.keys(value)) {
+          if (!Object.prototype.hasOwnProperty.call(props, key)) {
+            errors.push(`${label}.${key} is not allowed`);
+          }
         }
       }
+      for (const [key, subSchema] of Object.entries(props)) {
+        if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+        validateValueAgainstSchema(subSchema, value[key], `${label}.${key}`, errors);
+      }
+      return;
     }
-    for (const [key, subSchema] of Object.entries(props)) {
-      if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
-      validateValueAgainstSchema(subSchema, value[key], `${label}.${key}`, errors);
-    }
-    return;
-  }
-
-  if (Array.isArray(schema.enum) && !schema.enum.includes(value)) {
-    errors.push(`${label} must be one of: ${schema.enum.join(", ")}`);
+    default:
+      return;
   }
 }
 
@@ -442,10 +438,7 @@ export function validateToolArgs(name, args) {
   return null;
 }
 
-async function buildActiveProviderStatus(
-  pluginCfg,
-  { stateRoot, forceRefreshEnv = false, deps }
-) {
+async function buildActiveProviderStatus(pluginCfg, { stateRoot, deps }) {
   const resolveKeyFn = deps?.resolveProviderApiKey || resolveProviderApiKey;
   const getPiModelsFn = deps?.getPiModels || getPiModels;
 
@@ -471,10 +464,9 @@ async function buildActiveProviderStatus(
 
   let providerIds = [];
   try {
-    if (models && typeof models.getProviders === "function") {
-      providerIds = models
-        .getProviders()
-        .map((p) => (p && typeof p.id === "string" ? p.id : null))
+    if (models) {
+      providerIds = (models.getProviders() || [])
+        .map((p) => p?.id)
         .filter(Boolean);
     }
   } catch {
@@ -493,31 +485,18 @@ async function buildActiveProviderStatus(
   status.provider = providerId;
 
   try {
-    const keyRes = resolveKeyFn(providerId, pluginCfg, {
-      forceRefresh: forceRefreshEnv,
-      stateRoot,
-    });
+    const keyRes = resolveKeyFn(providerId, pluginCfg, { stateRoot });
     status.available = Boolean(keyRes?.key);
     status.authSource = keyRes?.source || "none";
     status.maskedHint = keyRes?.maskedHint || "";
-    status.envVars = Array.isArray(keyRes?.envCandidates) ? keyRes.envCandidates : [];
+    status.envVars = keyRes?.envCandidates || [];
   } catch {
     // keep defaults
   }
 
   if (!modelId && models) {
     try {
-      const providerEntry =
-        typeof models.getProvider === "function" ? models.getProvider(providerId) : null;
-      if (providerEntry && typeof providerEntry.getDefaultModelId === "function") {
-        modelId = providerEntry.getDefaultModelId() || "";
-      }
-      if (!modelId && providerEntry && typeof providerEntry.getModels === "function") {
-        const list = providerEntry.getModels() || [];
-        if (Array.isArray(list) && list.length > 0 && typeof list[0]?.id === "string") {
-          modelId = list[0].id;
-        }
-      }
+      modelId = resolveFirstModelId(models, providerId);
     } catch {
       // ignore
     }
@@ -544,16 +523,6 @@ function buildDashboardSummaryText({ stats, config, activeProviderStatus }) {
   ].join("\n");
 }
 
-function buildTestProviderPayloadError(provider, model, message) {
-  return {
-    ok: false,
-    provider,
-    model: model || "",
-    latencyMs: 0,
-    error: message,
-  };
-}
-
 export async function executeToolCall(
   name,
   args,
@@ -573,28 +542,30 @@ export async function executeToolCall(
 
   const a = args;
 
-  const loadConfigFn = deps?.loadPluginConfig || loadPluginConfig;
-  const saveConfigFn = deps?.savePluginConfig || savePluginConfig;
-  const discoverProvidersFn = deps?.discoverProviders || discoverProviders;
-  const fullCatalogFn = deps?.getFullProviderCatalog || getFullProviderCatalog;
-  const resolvePiModelFn = deps?.resolvePiModel || resolvePiModel;
-  const resolveKeyFn = deps?.resolveProviderApiKey || resolveProviderApiKey;
-  const getBuiltinEnvMapFn = deps?.getBuiltinProviderEnvMap || getBuiltinProviderEnvMap;
-  const generateRepoMapFn = deps?.generateRepoMap || generateRepoMap;
-  const runWorkerFn = deps?.runPiWorkerTask || runPiWorkerTask;
-  const setKeyFn = deps?.setStoredApiKey || setStoredApiKey;
-  const deleteKeyFn = deps?.deleteStoredApiKey || deleteStoredApiKey;
-  const aggregateStatsFn =
-    deps?.aggregatePluginStats || deps?.aggregateStats || aggregatePluginStats;
-  const checkForUpdateFn = deps?.checkForPluginUpdate || checkForPluginUpdate;
-  const applyUpdateFn = deps?.applyPluginUpdate || applyPluginUpdate;
-  const getCachedUpdateFn = deps?.getCachedUpdateStatus || getCachedUpdateStatus;
-  const getActiveRunsFn = deps?.getActiveWorkerRuns || getActiveWorkerRuns;
+  const fns = {
+    loadConfig: deps?.loadPluginConfig || loadPluginConfig,
+    saveConfig: deps?.savePluginConfig || savePluginConfig,
+    discoverProviders: deps?.discoverProviders || discoverProviders,
+    fullCatalog: deps?.getFullProviderCatalog || getFullProviderCatalog,
+    resolvePiModel: deps?.resolvePiModel || resolvePiModel,
+    resolveKey: deps?.resolveProviderApiKey || resolveProviderApiKey,
+    getBuiltinEnvMap: deps?.getBuiltinProviderEnvMap || getBuiltinProviderEnvMap,
+    generateRepoMap: deps?.generateRepoMap || generateRepoMap,
+    runWorker: deps?.runPiWorkerTask || runPiWorkerTask,
+    setKey: deps?.setStoredApiKey || setStoredApiKey,
+    deleteKey: deps?.deleteStoredApiKey || deleteStoredApiKey,
+    aggregateStats: deps?.aggregatePluginStats || aggregatePluginStats,
+    checkForUpdate: deps?.checkForPluginUpdate || checkForPluginUpdate,
+    applyUpdate: deps?.applyPluginUpdate || applyPluginUpdate,
+    getCachedUpdate: deps?.getCachedUpdateStatus || getCachedUpdateStatus,
+    getActiveRuns: deps?.getActiveWorkerRuns || getActiveWorkerRuns,
+    importProfile: deps?.importShareableModelConfig || importShareableModelConfig,
+  };
 
   try {
     if (name === "pig_list_providers") {
-      const pluginCfg = loadConfigFn(configPath);
-      const providers = await discoverProvidersFn(pluginCfg, { stateRoot });
+      const pluginCfg = fns.loadConfig(configPath);
+      const providers = await fns.discoverProviders(pluginCfg, { stateRoot });
       activeLogger.info("tool.pig_list_providers", { count: providers.length });
       return {
         content: [
@@ -608,9 +579,9 @@ export async function executeToolCall(
     }
 
     if (name === "pig_repo_map") {
-      const res = await generateRepoMapFn({
+      const res = await fns.generateRepoMap({
         cwd: a.cwd,
-        subdir: typeof a.subdir === "string" ? a.subdir : "",
+        subdir: a.subdir ?? "",
         maxLines: typeof a.max_lines === "number" ? a.max_lines : undefined,
         refresh: a.refresh === true,
         generate: a.generate === true,
@@ -635,31 +606,23 @@ export async function executeToolCall(
             ? Number(p.total)
             : undefined;
         if (sendNotificationFn && progressToken !== undefined && progressToken !== null) {
-          try {
-            const params = { progressToken, progress: step, message };
-            if (total !== undefined) params.total = total;
-            Promise.resolve(
-              sendNotificationFn({ method: "notifications/progress", params })
-            ).catch(() => {});
-          } catch {
-            // best-effort progress notification
-          }
+          const params = { progressToken, progress: step, message };
+          if (total !== undefined) params.total = total;
+          Promise.resolve(
+            sendNotificationFn({ method: "notifications/progress", params })
+          ).catch(() => {});
         }
-        try {
-          if (server && typeof server.sendLoggingMessage === "function") {
-            Promise.resolve(
-              server.sendLoggingMessage({
-                level: "info",
-                logger: "pig-ravity",
-                data: message,
-              })
-            ).catch(() => {});
-          }
-        } catch {
-          // best-effort logging message
+        if (server && typeof server.sendLoggingMessage === "function") {
+          Promise.resolve(
+            server.sendLoggingMessage({
+              level: "info",
+              logger: "pig-ravity",
+              data: message,
+            })
+          ).catch(() => {});
         }
       };
-      return await runWorkerFn(a, {
+      return await fns.runWorker(a, {
         extra,
         logger: activeLogger,
         stateRoot,
@@ -671,8 +634,8 @@ export async function executeToolCall(
     if (name === "pig_dashboard") {
       const tab = a.tab === "config" ? "config" : "stats";
       const range = VALID_RANGES.includes(a.range) ? a.range : "30d";
-      const pluginCfg = loadConfigFn(configPath);
-      const stats = aggregateStatsFn(stateRoot, { range });
+      const pluginCfg = fns.loadConfig(configPath);
+      const stats = fns.aggregateStats(stateRoot, { range });
       const activeProviderStatus = await buildActiveProviderStatus(pluginCfg, {
         stateRoot,
         deps,
@@ -682,11 +645,11 @@ export async function executeToolCall(
         stats,
         config: pluginCfg,
         activeProviderStatus,
-        updateStatus: getCachedUpdateFn({
+        updateStatus: fns.getCachedUpdate({
           pluginRoot: PLUGIN_INSTALL_ROOT,
           stateRoot,
         }),
-        activeRuns: getActiveRunsFn(),
+        activeRuns: fns.getActiveRuns(),
       };
       activeLogger.info("tool.pig_dashboard", {
         tab,
@@ -712,18 +675,20 @@ export async function executeToolCall(
       const range = VALID_RANGES.includes(a.range) ? a.range : "30d";
       const includeCatalog = a.includeCatalog !== false;
       const forceRefreshEnv = a.forceRefreshEnv === true;
-      const pluginCfg = loadConfigFn(configPath);
-      const stats = aggregateStatsFn(stateRoot, { range });
+      const cachedUpdate = () =>
+        fns.getCachedUpdate({ pluginRoot: PLUGIN_INSTALL_ROOT, stateRoot });
+      const pluginCfg = fns.loadConfig(configPath);
+      const stats = fns.aggregateStats(stateRoot, { range });
       const payload = {
         stats,
         config: pluginCfg,
         shareableModelConfig: exportShareableModelConfig(pluginCfg),
-        activeRuns: getActiveRunsFn(),
+        activeRuns: fns.getActiveRuns(),
         updateStatus: null,
       };
       if (a.applyUpdate === true) {
         try {
-          payload.updateApplyResult = await applyUpdateFn({
+          payload.updateApplyResult = await fns.applyUpdate({
             pluginRoot: PLUGIN_INSTALL_ROOT,
             stateRoot,
             logger: activeLogger,
@@ -738,7 +703,7 @@ export async function executeToolCall(
       const wantUpdateCheck = a.checkUpdate === true || a.forceUpdateCheck === true;
       if (wantUpdateCheck) {
         try {
-          payload.updateStatus = await checkForUpdateFn({
+          payload.updateStatus = await fns.checkForUpdate({
             pluginRoot: PLUGIN_INSTALL_ROOT,
             stateRoot,
             force: a.forceUpdateCheck === true,
@@ -746,21 +711,15 @@ export async function executeToolCall(
             logger: activeLogger,
           });
         } catch {
-          payload.updateStatus = getCachedUpdateFn({
-            pluginRoot: PLUGIN_INSTALL_ROOT,
-            stateRoot,
-          });
+          payload.updateStatus = cachedUpdate();
         }
       } else {
-        payload.updateStatus = getCachedUpdateFn({
-          pluginRoot: PLUGIN_INSTALL_ROOT,
-          stateRoot,
-        });
+        payload.updateStatus = cachedUpdate();
         if (!payload.updateStatus && a.applyUpdate !== true) {
           // Trigger a silent, non-blocking background check to warm the cache
           try {
             Promise.resolve(
-              checkForUpdateFn({
+              fns.checkForUpdate({
                 pluginRoot: PLUGIN_INSTALL_ROOT,
                 stateRoot,
                 autoUpdate: Boolean(pluginCfg.autoUpdate),
@@ -773,7 +732,7 @@ export async function executeToolCall(
         }
       }
       if (includeCatalog) {
-        payload.providers = await fullCatalogFn(pluginCfg, {
+        payload.providers = await fns.fullCatalog(pluginCfg, {
           stateRoot,
           forceRefreshEnv,
         });
@@ -798,18 +757,16 @@ export async function executeToolCall(
 
     if (name === "pig_ui_save_config") {
       const { modelProfile, ...rest } = a;
-      const importProfileFn =
-        deps?.importShareableModelConfig || importShareableModelConfig;
       let saved;
       if (modelProfile !== undefined) {
-        saved = importProfileFn(modelProfile, configPath);
+        saved = fns.importProfile(modelProfile, configPath);
         if (Object.keys(rest).length > 0) {
-          saved = saveConfigFn(rest, configPath);
+          saved = fns.saveConfig(rest, configPath);
         }
       } else {
-        saved = saveConfigFn(rest, configPath);
+        saved = fns.saveConfig(rest, configPath);
       }
-      const providers = await fullCatalogFn(saved, {
+      const providers = await fns.fullCatalog(saved, {
         stateRoot,
         forceRefreshEnv: true,
       });
@@ -840,10 +797,10 @@ export async function executeToolCall(
       const apiKey = a.apiKey;
       const status =
         apiKey.trim().length === 0
-          ? deleteKeyFn(provider, stateRoot)
-          : setKeyFn(provider, apiKey, stateRoot);
-      const pluginCfg = loadConfigFn(configPath);
-      const providers = await fullCatalogFn(pluginCfg, {
+          ? fns.deleteKey(provider, stateRoot)
+          : fns.setKey(provider, apiKey, stateRoot);
+      const pluginCfg = fns.loadConfig(configPath);
+      const providers = await fns.fullCatalog(pluginCfg, {
         stateRoot,
         forceRefreshEnv: true,
       });
@@ -870,8 +827,15 @@ export async function executeToolCall(
           'invalid arguments (pig_ui_test_provider): args.provider must be a non-empty string'
         );
       }
-      const pluginCfg = loadConfigFn(configPath);
-      let modelId = typeof a.model === "string" ? a.model.trim() : "";
+      const failPayload = (model, message, latencyMs = 0) => ({
+        ok: false,
+        provider,
+        model: model || "",
+        latencyMs,
+        error: message,
+      });
+      const pluginCfg = fns.loadConfig(configPath);
+      let modelId = (a.model ?? "").trim();
       if (!modelId) {
         const preferredProvider =
           typeof pluginCfg?.defaultProvider === "string"
@@ -886,34 +850,18 @@ export async function executeToolCall(
         }
       }
 
-      let resolved = await resolvePiModelFn(provider, modelId, pluginCfg);
+      let resolved = await fns.resolvePiModel(provider, modelId, pluginCfg);
       let models = resolved?.models || null;
       let resolvedModel = resolved?.model || null;
 
       if (!resolvedModel && !modelId && models) {
         try {
-          const providerEntry =
-            typeof models.getProvider === "function" ? models.getProvider(provider) : null;
-          if (providerEntry && typeof providerEntry.getDefaultModelId === "function") {
-            modelId = providerEntry.getDefaultModelId() || "";
-          }
-          if (!modelId && providerEntry && typeof providerEntry.getModels === "function") {
-            const list = providerEntry.getModels() || [];
-            if (Array.isArray(list) && list.length > 0 && typeof list[0]?.id === "string") {
-              modelId = list[0].id;
-            }
-          }
-          if (!modelId && typeof models.getModels === "function") {
-            const list = models.getModels(provider) || [];
-            if (Array.isArray(list) && list.length > 0 && typeof list[0]?.id === "string") {
-              modelId = list[0].id;
-            }
-          }
+          modelId = resolveFirstModelId(models, provider);
         } catch {
-          // ignore
+          modelId = "";
         }
         if (modelId) {
-          resolved = await resolvePiModelFn(provider, modelId, pluginCfg);
+          resolved = await fns.resolvePiModel(provider, modelId, pluginCfg);
           models = resolved?.models || models;
           resolvedModel = resolved?.model || null;
         }
@@ -925,7 +873,7 @@ export async function executeToolCall(
             ? `model "${modelId}" not found on provider "${provider}"`
             : `no model could be resolved for provider "${provider}"`
           : "provider models runtime does not support completeSimple";
-        const payload = buildTestProviderPayloadError(provider, modelId, reason);
+        const payload = failPayload(modelId, reason);
         activeLogger.warn("tool.pig_ui_test_provider", {
           provider,
           model: modelId,
@@ -940,16 +888,14 @@ export async function executeToolCall(
 
       let builtinEnvMap = null;
       try {
-        if (typeof getBuiltinEnvMapFn === "function") {
-          builtinEnvMap = await getBuiltinEnvMapFn(models);
-        }
+        builtinEnvMap = await fns.getBuiltinEnvMap(models);
       } catch {
         builtinEnvMap = null;
       }
 
       let apiKey = null;
       try {
-        const keyRes = resolveKeyFn(provider, pluginCfg, {
+        const keyRes = fns.resolveKey(provider, pluginCfg, {
           forceRefresh: true,
           stateRoot,
           builtinEnvMap,
@@ -1010,13 +956,7 @@ export async function executeToolCall(
           err?.name === "TimeoutError" || /time(d)?\s*out|abort/i.test(rawMsg)
             ? "request timed out after 10000ms"
             : rawMsg;
-        const payload = {
-          ok: false,
-          provider,
-          model: modelUsed,
-          latencyMs,
-          error: error.slice(0, 300),
-        };
+        const payload = failPayload(modelUsed, error.slice(0, 300), latencyMs);
         activeLogger.warn("tool.pig_ui_test_provider", {
           provider,
           model: modelUsed,
@@ -1110,7 +1050,6 @@ export function createPigMcpServer(opts = {}) {
 
 const isMainEntry =
   typeof process.argv[1] === "string" &&
-  process.argv[1].length > 0 &&
   path.resolve(process.argv[1]) === __filename;
 
 if (isMainEntry) {

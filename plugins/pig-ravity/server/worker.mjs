@@ -13,9 +13,11 @@ import {
   getPiModels,
   loadPluginConfig,
   normalizeReasoningEffort,
+  resolveFirstModelId,
   resolvePiModel,
   resolveProviderApiKey,
 } from "./config.mjs";
+import { IS_CASE_INSENSITIVE_FS } from "./fs-utils.mjs";
 import { pruneOldFiles } from "./logger.mjs";
 import {
   acquireLockWithStaleRecovery,
@@ -32,8 +34,6 @@ const MAX_REPORTS_PER_REPO = 20;
 const MAX_SAVED_SESSIONS = 30;
 const MAX_SESSION_BYTES = 512 * 1024;
 const CANCEL_POLL_MS = 250;
-const IS_CASE_INSENSITIVE_FS =
-  process.platform === "win32" || process.platform === "darwin";
 
 export const STRICT_WORKER_SYSTEM_PROMPT = [
   "You are a focused single-step coding engineer commanded by Antigravity.",
@@ -67,10 +67,10 @@ export async function waitForActiveWorkersShutdown(timeoutMs = 5000) {
   if (activeWorkerCleanups.size === 0) return true;
   const pending = Array.from(activeWorkerCleanups);
   const allDone = Promise.allSettled(pending).then(() => true);
-  const waitMs = Number.isFinite(Number(timeoutMs)) ? Math.max(0, Number(timeoutMs)) : 5000;
+  const waitMs = timeoutMs > 0 ? timeoutMs : 5000;
   const timeout = new Promise((resolve) => {
     const timer = setTimeout(() => resolve(false), waitMs);
-    if (typeof timer.unref === "function") timer.unref();
+    timer.unref();
   });
   return Promise.race([allDone, timeout]);
 }
@@ -106,7 +106,7 @@ function saveSessionMessages(sessionId, messages, meta, projectDataDir) {
     const sessionsDir = path.join(projectDataDir, "sessions");
     fs.mkdirSync(sessionsDir, { recursive: true });
     // Keep only serializable non-empty messages, capped by count and total <= 512KB
-    let trimmed = Array.isArray(messages) ? messages.slice(-80) : [];
+    let trimmed = messages.slice(-80);
     const metaHead = { sessionId, updatedAt: new Date().toISOString(), ...meta };
     const serialize = (msgs) => JSON.stringify({ ...metaHead, messages: msgs });
     let payload = serialize(trimmed);
@@ -131,30 +131,33 @@ function extractTextFromMessage(msg) {
 }
 
 function deriveWorkerSummary(explicitSummary, task) {
-  if (typeof explicitSummary === "string" && explicitSummary.trim().length > 0) {
-    const cleaned = explicitSummary.replace(/\s+/g, " ").trim();
-    return cleaned.length > 24 ? cleaned.slice(0, 24) : cleaned;
+  let text = typeof explicitSummary === "string" ? explicitSummary : "";
+  if (!text.trim()) {
+    text =
+      typeof task === "string"
+        ? (task.split(/\r?\n/).find((line) => line.trim()) || "").replace(
+            /[`*_#>\-]+/g,
+            " "
+          )
+        : "";
   }
-  const firstLine =
-    typeof task === "string"
-      ? (task.split(/\r?\n/).find((line) => line.trim().length > 0) || "")
-          .replace(/[`*_#>\-]+/g, " ")
-          .replace(/\s+/g, " ")
-          .trim()
-      : "";
-  if (!firstLine) return "执行任务";
-  return firstLine.length > 24 ? `${firstLine.slice(0, 24)}` : firstLine;
+  const cleaned = text.replace(/\s+/g, " ").trim();
+  if (!cleaned) return "执行任务";
+  return cleaned.slice(0, 24);
+}
+
+function pickToolArg(args, keys) {
+  if (!args || typeof args !== "object") return null;
+  for (const key of keys) {
+    if (typeof args[key] === "string" && args[key].trim()) {
+      return { key, value: args[key] };
+    }
+  }
+  return null;
 }
 
 function describeToolAction(toolName, args) {
-  const rawPath =
-    args && typeof args === "object"
-      ? typeof args.path === "string"
-        ? args.path
-        : typeof args.file_path === "string"
-          ? args.file_path
-          : ""
-      : "";
+  const rawPath = pickToolArg(args, ["path", "file_path"])?.value || "";
   const fileName = rawPath ? path.basename(rawPath.replaceAll("\\", "/")) : "";
   switch (toolName) {
     case "read":
@@ -176,14 +179,10 @@ function describeToolAction(toolName, args) {
 }
 
 function summarizeToolArgs(args) {
-  if (!args || typeof args !== "object") return "";
-  for (const key of ["path", "command", "file_path"]) {
-    if (typeof args[key] === "string" && args[key].trim()) {
-      const v = args[key].replace(/\s+/g, " ").trim();
-      return `${key}=${v.length > 120 ? v.slice(0, 120) + "..." : v}`;
-    }
-  }
-  return "";
+  const picked = pickToolArg(args, ["path", "command", "file_path"]);
+  if (!picked) return "";
+  const v = picked.value.replace(/\s+/g, " ").trim();
+  return `${picked.key}=${v.length > 120 ? v.slice(0, 120) + "..." : v}`;
 }
 
 function readCancelSignal(stateRoot = STATE_ROOT) {
@@ -198,12 +197,12 @@ function readCancelSignal(stateRoot = STATE_ROOT) {
 
 function buildUserTaskPrompt({ task, plan, allowedFiles, readOnly }) {
   const parts = [];
-  if (typeof plan === "string" && plan.trim().length > 0) {
+  if (plan?.trim()) {
     parts.push(`Plan file: ${plan.trim()} (read only the assigned step; do NOT modify the plan file).`);
   }
   if (readOnly) {
     parts.push("Mode: READ-ONLY (do not create, modify, or delete any files).");
-  } else if (Array.isArray(allowedFiles) && allowedFiles.length > 0) {
+  } else if (allowedFiles?.length > 0) {
     parts.push(`Allowed files whitelist: ${allowedFiles.join(", ")}`);
   }
   parts.push("", "Task:", task);
@@ -283,9 +282,7 @@ export async function runPiWorkerTask(
       'error: ALLOW_UNRESTRICTED_DISABLED: allow_unrestricted is rejected unless config.json has allowUnrestricted: true (set it via pig_dashboard config panel).'
     );
   }
-  const allowUnrestricted = requestedUnrestricted;
-
-  if (!isReadOnly && allowedFilesList.length === 0 && !allowUnrestricted) {
+  if (!isReadOnly && allowedFilesList.length === 0 && !requestedUnrestricted) {
     return errorResult(
       "error: allowed_files is required for write tasks to prevent scope drift (pass a non-empty allowed_files array, set read_only: true for read-only tasks, or pass allow_unrestricted: true explicitly)."
     );
@@ -320,34 +317,18 @@ export async function runPiWorkerTask(
 
   let modelsInstance = null;
   try {
-    if (typeof getPiModelsFn === "function") {
-      modelsInstance = await getPiModelsFn(pluginCfg);
-    }
+    modelsInstance = await getPiModelsFn(pluginCfg);
   } catch {
     modelsInstance = null;
   }
 
   if (!resolvedModelId) {
     // Non-default provider without an explicit model: pick its first available model
-    let firstModelId = null;
     try {
-      let list = [];
-      const providerEntry =
-        typeof modelsInstance?.getProvider === "function"
-          ? modelsInstance.getProvider(resolvedProviderId)
-          : null;
-      if (providerEntry && typeof providerEntry.getModels === "function") {
-        list = providerEntry.getModels() || [];
-      } else if (typeof modelsInstance?.getModels === "function") {
-        list = modelsInstance.getModels(resolvedProviderId) || [];
-      }
-      if (Array.isArray(list) && list.length > 0 && typeof list[0]?.id === "string") {
-        firstModelId = list[0].id;
-      }
+      resolvedModelId = resolveFirstModelId(modelsInstance, resolvedProviderId);
     } catch {
-      firstModelId = null;
+      // ignore
     }
-    if (firstModelId) resolvedModelId = firstModelId;
   }
 
   if (!resolvedModelId) {
@@ -358,9 +339,7 @@ export async function runPiWorkerTask(
 
   let builtinEnvMap = null;
   try {
-    if (typeof getBuiltinEnvMapFn === "function") {
-      builtinEnvMap = await getBuiltinEnvMapFn(modelsInstance);
-    }
+    builtinEnvMap = await getBuiltinEnvMapFn(modelsInstance);
   } catch {
     builtinEnvMap = null;
   }
@@ -381,27 +360,15 @@ export async function runPiWorkerTask(
     } else {
       let altAuth = false;
       try {
-        if (
-          modelsInstance &&
-          typeof modelsInstance.checkProviderAuth === "function" &&
-          typeof modelsInstance.getProvider === "function"
-        ) {
-          const providerEntry = modelsInstance.getProvider(resolvedProviderId);
-          if (providerEntry) {
-            altAuth = Boolean(await modelsInstance.checkProviderAuth(providerEntry, undefined));
-          }
+        const providerEntry = modelsInstance?.getProvider?.(resolvedProviderId);
+        if (providerEntry && typeof modelsInstance.checkProviderAuth === "function") {
+          altAuth = Boolean(await modelsInstance.checkProviderAuth(providerEntry, undefined));
+        }
+        if (!altAuth && typeof modelsInstance?.checkAuth === "function") {
+          altAuth = Boolean(await modelsInstance.checkAuth(resolvedProviderId));
         }
       } catch {
         altAuth = false;
-      }
-      if (!altAuth) {
-        try {
-          if (modelsInstance && typeof modelsInstance.checkAuth === "function") {
-            altAuth = Boolean(await modelsInstance.checkAuth(resolvedProviderId));
-          }
-        } catch {
-          altAuth = false;
-        }
       }
       if (altAuth) authResolved = true;
     }
@@ -648,7 +615,7 @@ export async function runPiWorkerTask(
             targetCwd,
             repoSnapshot,
             allowedFilesList,
-            allowUnrestricted
+            requestedUnrestricted
           );
           if (!check.allowed) {
             blockedToolCalls.push(check.reason);
@@ -723,23 +690,21 @@ export async function runPiWorkerTask(
 
     const agent = new Agent(agentOptions);
 
-    if (typeof agent.subscribe === "function") {
-      agent.subscribe((ev) => {
-        if (ev.type === "tool_execution_start") {
-          const action = describeToolAction(ev.toolName, ev.args);
-          activeRun.currentAction = action;
-          emitProgress(action);
-          const line = `[tool -> ${ev.toolName}] ${summarizeToolArgs(ev.args)}`.trim();
-          reportLines.push(line);
-          conciseLog.push(line);
-        } else if (ev.type === "tool_execution_end") {
-          const status = ev.isError ? "error" : "ok";
-          const line = `[tool <- ${ev.toolName} ${status}]`;
-          reportLines.push(line);
-          if (ev.isError) conciseLog.push(line);
-        }
-      });
-    }
+    agent.subscribe((ev) => {
+      if (ev.type === "tool_execution_start") {
+        const action = describeToolAction(ev.toolName, ev.args);
+        activeRun.currentAction = action;
+        emitProgress(action);
+        const line = `[tool -> ${ev.toolName}] ${summarizeToolArgs(ev.args)}`.trim();
+        reportLines.push(line);
+        conciseLog.push(line);
+      } else if (ev.type === "tool_execution_end") {
+        const status = ev.isError ? "error" : "ok";
+        const line = `[tool <- ${ev.toolName} ${status}]`;
+        reportLines.push(line);
+        if (ev.isError) conciseLog.push(line);
+      }
+    });
 
     triggerAbort = (reason) => {
       if (abortReason) return;
@@ -765,13 +730,11 @@ export async function runPiWorkerTask(
       }
     }
 
-    const conversationIdRaw =
-      typeof extra?._meta?.conversationId === "string" && extra._meta.conversationId.trim()
-        ? extra._meta.conversationId.trim()
-        : typeof extra?.conversationId === "string" && extra.conversationId.trim()
-          ? extra.conversationId.trim()
-          : "";
-    const conversationId = conversationIdRaw;
+    const conversationId = (
+      extra?._meta?.conversationId ??
+      extra?.conversationId ??
+      ""
+    ).trim();
 
     // Layer 2: Stop Hook cancel signal file polling (USER_CANCELED fallback)
     const normTargetCwd = normComparePath(targetCwd);
@@ -792,13 +755,13 @@ export async function runPiWorkerTask(
         triggerAbort("USER_CANCELED");
       }
     }, CANCEL_POLL_MS);
-    if (typeof cancelPollTimer.unref === "function") cancelPollTimer.unref();
+    cancelPollTimer.unref();
 
     // Layer 3: Adaptive timeout
     timeoutTimer = setTimeout(() => {
       triggerAbort("TIMEOUT");
     }, timeoutSec * 1000);
-    if (typeof timeoutTimer.unref === "function") timeoutTimer.unref();
+    timeoutTimer.unref();
 
     let runThrownError = null;
     try {
@@ -837,12 +800,12 @@ export async function runPiWorkerTask(
 
     // Layer 2 post-run Git scope verification & auto-rollback
     const scopeCheck = enforceRollbackFn(repoSnapshot, allowedFilesList, isReadOnly) || {};
-    const rolledBack = Array.isArray(scopeCheck.rolledBack) ? scopeCheck.rolledBack : [];
-    const modifiedPreExisting = Array.isArray(scopeCheck.modifiedPreExisting)
-      ? scopeCheck.modifiedPreExisting
-      : [];
-    const restoreFailed = Array.isArray(scopeCheck.restoreFailed) ? scopeCheck.restoreFailed : [];
-    const keptAllowed = Array.isArray(scopeCheck.keptAllowed) ? scopeCheck.keptAllowed : [];
+    const {
+      rolledBack = [],
+      modifiedPreExisting = [],
+      restoreFailed = [],
+      keptAllowed = [],
+    } = scopeCheck;
     const hasOutOfScope = rolledBack.length > 0 || modifiedPreExisting.length > 0;
     const gitStatusCheckFailed =
       !isReadOnly &&
