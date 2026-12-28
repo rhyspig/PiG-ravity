@@ -167,18 +167,6 @@ function fmtPrice(cost) {
   return `$${trimFixed(inp, 2)}/${trimFixed(out, 2)}`;
 }
 
-function fmtRate(v) {
-  const n = num(v);
-  return trimFixed(n, 1);
-}
-
-function shortProvider(provider) {
-  const raw = String(provider || "").trim();
-  if (!raw) return "—";
-  const seg = raw.split(/[-_.]/)[0] || raw;
-  return seg.length > 10 ? seg.slice(0, 10) : seg;
-}
-
 function stripV(v) {
   return String(v ?? "").trim().replace(/^v/i, "");
 }
@@ -259,7 +247,7 @@ async function applyUpdateNow() {
       applyUpdate: true,
     });
     const result = data?.updateApplyResult || {};
-    applyStatePayload(data);
+    applyPayload(data);
     if (result.ok) {
       state.updateBarOpen = false;
       renderChrome();
@@ -292,14 +280,9 @@ function fmtElapsedSec(sec) {
   return `${Math.floor(s / 60)}m${pad2(s % 60)}s`;
 }
 
-function hasOwn(obj, key) {
-  return Boolean(obj) && Object.prototype.hasOwnProperty.call(obj, key);
-}
-
 function currentConfigEntry(id) {
-  return state.config?.customProviders && hasOwn(state.config.customProviders, id)
-    ? state.config.customProviders[id]
-    : null;
+  const map = state.config?.customProviders;
+  return map && Object.prototype.hasOwnProperty.call(map, id) ? map[id] : null;
 }
 
 function isCustomProvider(entry) {
@@ -345,43 +328,50 @@ function deriveActiveStatus() {
   const prev = state.activeStatus || {};
   const pid = String(cfg.defaultProvider || "").trim();
   const list = Array.isArray(state.providers) ? state.providers : null;
-  const entry = list && pid ? list.find((p) => p.id === pid) : null;
-  let available = false;
-  let authSource = "none";
-  let maskedHint = "";
-  let envVars = [];
-  let model = String(cfg.defaultModel || "").trim();
-  if (entry) {
-    available = Boolean(entry.available);
-    authSource = entry.authSource || "none";
-    maskedHint = entry.maskedHint || "";
-    envVars = Array.isArray(entry.envVars) ? entry.envVars : [];
-    if (!model) model = entry.defaultModel || "";
-  } else if (!list && pid && prev.provider === pid) {
-    available = Boolean(prev.available);
-    authSource = prev.authSource || "none";
-    maskedHint = prev.maskedHint || "";
-    envVars = Array.isArray(prev.envVars) ? prev.envVars : [];
-    if (!model) model = prev.model || "";
-  }
+  const entry = list
+    ? (pid && list.find((p) => p.id === pid)) || null
+    : pid && prev.provider === pid
+      ? prev
+      : null;
+  const fallbackModel = list ? entry?.defaultModel : entry?.model;
   state.activeStatus = {
     ...prev,
     configured: Boolean(pid),
     provider: pid,
-    model,
-    available,
-    authSource,
-    maskedHint,
-    envVars,
+    model: String(cfg.defaultModel || "").trim() || fallbackModel || "",
+    available: Boolean(entry?.available),
+    authSource: entry?.authSource || "none",
+    maskedHint: entry?.maskedHint || "",
+    envVars: Array.isArray(entry?.envVars) ? entry.envVars : [],
     reasoningEffort: cfg.reasoningEffort || prev.reasoningEffort || "low",
     totalProviders: list ? list.length : num(prev.totalProviders),
   };
 }
 
-function applyStatePayload(payload) {
+function normalizeStats(raw) {
+  const windows = raw.windows || {};
+  return {
+    summary: raw.summary || {},
+    windows,
+    h5: windows.h5 || {},
+    series: Array.isArray(raw.series) ? raw.series : [],
+    byModel: Array.isArray(raw.byModel) ? raw.byModel : [],
+    byProject: Array.isArray(raw.byProject) ? raw.byProject : [],
+    recent: Array.isArray(raw.recent) ? raw.recent : [],
+  };
+}
+const EMPTY_STATS = normalizeStats({});
+
+function applyPayload(payload, { dashboard = false } = {}) {
   if (!payload || typeof payload !== "object") return;
+  if (dashboard) {
+    if (payload.initialTab === "stats" || payload.initialTab === "config") {
+      state.tab = payload.initialTab;
+    }
+    if (payload.activeProviderStatus) state.activeStatus = payload.activeProviderStatus;
+  }
   if (payload.stats) {
-    state.stats = payload.stats;
+    state.stats = normalizeStats(payload.stats);
     if (payload.stats.range) state.range = payload.stats.range;
   }
   if (payload.config) state.config = payload.config;
@@ -389,47 +379,16 @@ function applyStatePayload(payload) {
     state.shareableModelConfig = payload.shareableModelConfig;
   }
   if (Array.isArray(payload.providers)) state.providers = payload.providers;
-  if (hasOwn(payload, "updateStatus") && payload.updateStatus !== undefined) {
+  if (payload.updateStatus !== undefined) {
     state.updateStatus = payload.updateStatus || null;
   }
   if (Array.isArray(payload.activeRuns)) state.activeRuns = payload.activeRuns;
   syncSelection();
   deriveActiveStatus();
-}
-
-function applyConfigData(data) {
-  if (data?.config) state.config = data.config;
-  if (data?.shareableModelConfig) {
-    state.shareableModelConfig = data.shareableModelConfig;
+  if (dashboard) {
+    renderAll();
+    preloadCatalog();
   }
-  if (Array.isArray(data?.providers)) state.providers = data.providers;
-  syncSelection();
-  deriveActiveStatus();
-}
-
-function applyCredentialData(data) {
-  if (Array.isArray(data?.providers)) state.providers = data.providers;
-  syncSelection();
-  deriveActiveStatus();
-}
-
-function applyDashboard(payload) {
-  if (!payload || typeof payload !== "object") return;
-  if (payload.initialTab === "stats" || payload.initialTab === "config") state.tab = payload.initialTab;
-  if (payload.stats) {
-    state.stats = payload.stats;
-    if (payload.stats.range) state.range = payload.stats.range;
-  }
-  if (payload.config) state.config = payload.config;
-  if (payload.activeProviderStatus) state.activeStatus = payload.activeProviderStatus;
-  if (hasOwn(payload, "updateStatus") && payload.updateStatus !== undefined) {
-    state.updateStatus = payload.updateStatus || null;
-  }
-  if (Array.isArray(payload.activeRuns)) state.activeRuns = payload.activeRuns;
-  syncSelection();
-  deriveActiveStatus();
-  renderAll();
-  preloadCatalog();
 }
 
 async function preloadCatalog() {
@@ -440,7 +399,7 @@ async function preloadCatalog() {
       range: state.range,
       includeCatalog: true,
     });
-    applyStatePayload(data);
+    applyPayload(data);
     if (state.tab === "config") renderMain();
     renderChrome();
   } catch {
@@ -460,7 +419,7 @@ async function refreshStats(range, { silent = false } = {}) {
       forceRefreshEnv: false,
     });
     if (seq !== statsSeq) return;
-    applyStatePayload(data);
+    applyPayload(data);
     if (state.tab === "stats") renderMain();
     renderChrome();
   } catch {
@@ -480,7 +439,7 @@ async function refreshAll() {
       includeCatalog: state.tab === "config" || !Array.isArray(state.providers),
       forceRefreshEnv: true,
     });
-    applyStatePayload(data);
+    applyPayload(data);
     renderAll();
   } catch {
     setToast("失败", "err");
@@ -500,7 +459,7 @@ async function checkUpdateManual() {
       includeCatalog: false,
       forceUpdateCheck: true,
     });
-    applyStatePayload(data);
+    applyPayload(data);
     if (state.updateStatus?.hasUpdate) {
       state.updateBarOpen = true;
       renderChrome();
@@ -515,19 +474,15 @@ async function checkUpdateManual() {
   }
 }
 
-async function openUpdateRepo() {
+function openUpdateRepo() {
   const url = state.updateStatus?.releaseUrl;
   if (!url) return;
-  try {
-    const res = await app.openLink({ url });
-    if (res?.isError) throw new Error("openLink failed");
-  } catch {
-    try {
-      window.open(url, "_blank", "noopener,noreferrer");
-    } catch {
-      setToast("失败", "err");
-    }
-  }
+  Promise.resolve()
+    .then(() => app.openLink({ url }))
+    .then((res) => {
+      if (res?.isError) throw new Error("openLink failed");
+    })
+    .catch(() => window.open(url, "_blank", "noopener,noreferrer"));
 }
 
 async function copyText(text) {
@@ -562,7 +517,7 @@ async function copyUpdateCommand() {
 async function saveConfigPatch(patch) {
   try {
     const data = await callTool("pig_ui_save_config", patch);
-    applyConfigData(data);
+    applyPayload(data);
     renderAll();
     setToast("已保存", "ok");
     return true;
@@ -575,7 +530,7 @@ async function saveConfigPatch(patch) {
 async function setCredential(provider, apiKey) {
   try {
     const data = await callTool("pig_ui_set_credential", { provider, apiKey });
-    applyCredentialData(data);
+    applyPayload(data);
     delete state.testStates[provider];
     state.secretDraft = "";
     state.secretVisible = false;
@@ -683,11 +638,11 @@ async function saveCustomProvider() {
     const data = await callTool("pig_ui_save_config", {
       customProviders: { [id]: entry },
     });
-    applyConfigData(data);
+    applyPayload(data);
     const key = String(f.apiKey || "").trim();
     if (key) {
       const credData = await callTool("pig_ui_set_credential", { provider: id, apiKey: key });
-      applyCredentialData(credData);
+      applyPayload(credData);
       delete state.testStates[id];
     }
     state.customForm = null;
@@ -713,7 +668,7 @@ async function deleteCustomProvider(id) {
     const data = await callTool("pig_ui_save_config", patch);
     if (state.customForm && state.customForm.id === id) state.customForm = null;
     if (state.selectedProviderId === id) state.selectedProviderId = null;
-    applyConfigData(data);
+    applyPayload(data);
     renderAll();
     setToast("已删除", "ok");
   } catch {
@@ -728,7 +683,7 @@ async function pickModel(provider, model) {
       defaultProvider: provider,
       defaultModel: model,
     });
-    applyConfigData(data);
+    applyPayload(data);
     rerenderConfig();
     renderChrome();
     setToast("已保存", "ok");
@@ -737,35 +692,29 @@ async function pickModel(provider, model) {
   }
 }
 
+function applyLimit(el, tier, mapKey, defaults, min, max) {
+  const map = state.config?.[mapKey] || {};
+  const cur = Math.round(num(map[tier] ?? defaults[tier]));
+  const parsed = parseInt(el.value, 10);
+  const val = Number.isFinite(parsed) ? Math.min(max, Math.max(min, parsed)) : cur;
+  el.value = String(val);
+  return val === cur ? null : { [mapKey]: { ...map, [tier]: val } };
+}
+
 async function saveLimitInput(el) {
   if (!el) return;
-  const tierSteps = el.dataset.limitSteps;
-  const tierTime = el.dataset.limitTime;
-  if (tierSteps) {
-    const steps = state.config?.maxStepsByEffort || {};
-    const cur = Math.round(num(steps[tierSteps] ?? DEFAULT_STEPS[tierSteps]));
-    const parsed = parseInt(el.value, 10);
-    const val = Number.isFinite(parsed) ? Math.min(100, Math.max(1, parsed)) : cur;
-    el.value = String(val);
-    if (val === cur) return;
-    await saveConfigPatch({ maxStepsByEffort: { ...steps, [tierSteps]: val } });
-    return;
-  }
-  if (tierTime) {
-    const timeouts = state.config?.timeoutSecByEffort || {};
-    const cur = Math.round(num(timeouts[tierTime] ?? DEFAULT_TIMEOUT[tierTime]));
-    const parsed = parseInt(el.value, 10);
-    const val = Number.isFinite(parsed) ? Math.min(3600, Math.max(10, parsed)) : cur;
-    el.value = String(val);
-    if (val === cur) return;
-    await saveConfigPatch({ timeoutSecByEffort: { ...timeouts, [tierTime]: val } });
-  }
+  const { limitSteps, limitTime } = el.dataset || {};
+  const patch = limitSteps
+    ? applyLimit(el, limitSteps, "maxStepsByEffort", DEFAULT_STEPS, 1, 100)
+    : limitTime
+      ? applyLimit(el, limitTime, "timeoutSecByEffort", DEFAULT_TIMEOUT, 10, 3600)
+      : null;
+  if (patch) await saveConfigPatch(patch);
 }
 
 function renderRunsBar() {
   const bar = $("runs-bar");
-  if (!bar) return;
-  const runs = Array.isArray(state.activeRuns) ? state.activeRuns : [];
+  const runs = state.activeRuns;
   if (!runs.length) {
     bar.classList.remove("has-runs");
     bar.innerHTML = "";
@@ -773,13 +722,13 @@ function renderRunsBar() {
   }
   const rows = runs
     .map((run) => {
-      const steps = Math.round(num(run?.steps));
-      const maxSteps = Math.round(num(run?.maxSteps));
+      const steps = Math.round(num(run.steps));
+      const maxSteps = Math.round(num(run.maxSteps));
       const stepText = maxSteps > 0 ? `第 ${steps}/${maxSteps} 步` : `第 ${steps} 步`;
-      const summary = String(run?.summary || "").trim();
-      const project = String(run?.project || "").trim();
-      const action = String(run?.currentAction || "").trim();
-      const start = num(run?.startedAtMs);
+      const summary = String(run.summary || "").trim();
+      const project = String(run.project || "").trim();
+      const action = String(run.currentAction || "").trim();
+      const start = num(run.startedAtMs);
       return `<div class="run-pill">
         <i class="dot dot-live"></i>
         <span class="run-state">执行中</span>
@@ -814,82 +763,55 @@ function tickRuns() {
 function renderChrome() {
   const active = state.activeStatus || {};
   const modelEl = $("active-model");
-  if (modelEl) {
-    const label = active.configured
-      ? `${active.provider}/${active.model || "—"}`
-      : "—";
-    const modelText = modelEl.querySelector(".model-chip-text");
-    if (modelText) modelText.textContent = label;
-    else modelEl.textContent = label;
-    modelEl.title = label;
-  }
-  const modelDot = $("active-model-dot");
-  if (modelDot) {
-    modelDot.className = `dot ${active.configured && active.available ? "dot-ok" : "dot-off"}`;
-  }
+  const label = active.configured ? `${active.provider}/${active.model || "—"}` : "—";
+  modelEl.querySelector(".model-chip-text").textContent = label;
+  modelEl.title = label;
+  $("active-model-dot").className = `dot ${active.configured && active.available ? "dot-ok" : "dot-off"}`;
   const statusEl = $("status-pill");
-  if (statusEl) {
-    let dot = "off";
-    let text = "";
-    if (state.toast) {
-      text = state.toast.text;
-      dot =
-        state.toast.kind === "err"
-          ? "err"
-          : state.toast.kind === "warn"
-            ? "warn"
-            : state.toast.kind === "ok"
-              ? "ok"
-              : "off";
-    } else if (state.updateStatus?.autoUpdated === true) {
-      dot = "ok";
-      text = "已自动更新";
-    } else if (!active.configured) {
-      dot = "off";
-      text = "未选";
-    } else if (active.available) {
-      dot = "ok";
-      text = "就绪";
-    } else {
-      dot = "warn";
-      text = "缺密钥";
-    }
-    statusEl.innerHTML = text
-      ? `<i class="dot dot-${dot}"></i><span>${esc(text)}</span>`
-      : "";
+  let dot = "off";
+  let text = "";
+  if (state.toast) {
+    text = state.toast.text;
+    const kind = state.toast.kind;
+    dot = kind === "err" || kind === "warn" || kind === "ok" ? kind : "off";
+  } else if (state.updateStatus?.autoUpdated === true) {
+    dot = "ok";
+    text = "已自动更新";
+  } else if (!active.configured) {
+    dot = "off";
+    text = "未选";
+  } else if (active.available) {
+    dot = "ok";
+    text = "就绪";
+  } else {
+    dot = "warn";
+    text = "缺密钥";
   }
+  statusEl.innerHTML = text ? `<i class="dot dot-${dot}"></i><span>${esc(text)}</span>` : "";
   document.querySelectorAll('[data-action="tab"]').forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === state.tab);
   });
   const refreshBtn = $("btn-refresh");
-  if (refreshBtn) {
-    refreshBtn.disabled = state.busyRefresh;
-    refreshBtn.classList.toggle("is-spinning", state.busyRefresh);
-  }
+  refreshBtn.disabled = state.busyRefresh;
+  refreshBtn.classList.toggle("is-spinning", state.busyRefresh);
   const checkBtn = $("btn-check-update");
-  if (checkBtn) {
-    checkBtn.disabled = state.checkingUpdate;
-    checkBtn.classList.toggle("is-spinning", state.checkingUpdate);
-  }
+  checkBtn.disabled = state.checkingUpdate;
+  checkBtn.classList.toggle("is-spinning", state.checkingUpdate);
   const update = state.updateStatus;
   const badge = $("update-badge");
-  if (badge) {
-    if (update && update.hasUpdate) {
-      badge.hidden = false;
-      badge.textContent = updateBadgeLabel(update);
-      badge.classList.toggle("open", Boolean(state.updateBarOpen));
-    } else {
-      badge.hidden = true;
-      badge.textContent = "";
-      badge.classList.remove("open");
-    }
+  if (update && update.hasUpdate) {
+    badge.hidden = false;
+    badge.textContent = updateBadgeLabel(update);
+    badge.classList.toggle("open", Boolean(state.updateBarOpen));
+  } else {
+    badge.hidden = true;
+    badge.textContent = "";
+    badge.classList.remove("open");
   }
   const updateBar = $("update-bar");
-  if (updateBar) {
-    const show = Boolean(update && update.hasUpdate && state.updateBarOpen);
-    updateBar.classList.toggle("open", show);
-    updateBar.innerHTML = show ? updateBarHtml(update) : "";
-  }
+  const show = Boolean(update && update.hasUpdate && state.updateBarOpen);
+  updateBar.classList.toggle("open", show);
+  updateBar.innerHTML = show ? updateBarHtml(update) : "";
   renderRunsBar();
 }
 
@@ -919,17 +841,37 @@ function renderAll() {
   renderMain();
 }
 
+function distListHtml(rows, labelOf) {
+  const list = rows.slice(0, 8);
+  if (!list.length) return `<div class="dash">—</div>`;
+  const max = Math.max(1, ...list.map((r) => num(r.totalTokens)));
+  return `<div class="dist-list">${list
+    .map((row) => {
+      const total = num(row.totalTokens);
+      const pct = total > 0 ? Math.max(2, Math.min(100, Math.round((total / max) * 100))) : 0;
+      const { label, avatar, title } = labelOf(row);
+      return `<div class="dist-row" style="--bh:${hashHue(avatar)}">
+        <div class="dist-top">
+          <div class="dist-name">
+            ${avatarHtml(avatar)}
+            <span class="name-ellipsis" title="${esc(title)}">${esc(label)}</span>
+          </div>
+          <div class="dist-val">
+            <span class="dist-tokens">${esc(fmtNum(total))}</span>
+            <span class="dist-cost">${esc(fmtUsd(row.costUsd))}</span>
+          </div>
+        </div>
+        <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
+      </div>`;
+    })
+    .join("")}</div>`;
+}
+
 function statsHtml() {
-  const stats = state.stats || {};
-  const summary = stats.summary || {};
-  const windows = stats.windows || {};
-  const h5 = windows.h5 || {};
-  const series = Array.isArray(stats.series) ? stats.series : [];
-  const byModel = Array.isArray(stats.byModel) ? stats.byModel : [];
-  const byProject = Array.isArray(stats.byProject) ? stats.byProject : [];
-  const recent = Array.isArray(stats.recent) ? stats.recent : [];
+  const { summary, h5, series, byModel, byProject, recent } = state.stats || EMPTY_STATS;
   const runs = num(summary.runs);
   const successRate = num(summary.successRate);
+  const rate = trimFixed(successRate, 1);
   const rateCls = successRate >= 95 ? "ok" : successRate >= 85 ? "warn" : runs > 0 ? "err" : "";
   const avgSteps = num(summary.avgSteps);
   const avgCost = runs > 0 ? num(summary.costUsd) / runs : 0;
@@ -947,9 +889,9 @@ function statsHtml() {
         <div class="kpi-foot">IN ${esc(fmtNum(summary.inputTokens))} · OUT ${esc(fmtNum(summary.outputTokens))}</div>
       </div>
       <div class="kpi kpi-runs">
-        <div class="kpi-top"><span class="kpi-label">调用</span><span class="kpi-badge${rateCls ? ` ${rateCls}` : ""}">${esc(fmtRate(successRate))}%</span></div>
+        <div class="kpi-top"><span class="kpi-label">调用</span><span class="kpi-badge${rateCls ? ` ${rateCls}` : ""}">${esc(rate)}%</span></div>
         <div class="kpi-val">${esc(fmtNum(summary.runs))}</div>
-        <div class="kpi-foot">成功率 ${esc(fmtRate(successRate))}%</div>
+        <div class="kpi-foot">成功率 ${esc(rate)}%</div>
       </div>
       <div class="kpi kpi-cost">
         <div class="kpi-top"><span class="kpi-label">费用</span><span class="kpi-badge">USD</span></div>
@@ -963,55 +905,15 @@ function statsHtml() {
       </div>
     </div>`;
 
-  const modelRows = byModel.slice(0, 8);
-  const maxModel = Math.max(1, ...modelRows.map((m) => num(m.totalTokens)));
-  const modelHtml = modelRows.length
-    ? `<div class="dist-list">${modelRows
-        .map((m) => {
-          const total = num(m.totalTokens);
-          const pct = total > 0 ? Math.max(2, Math.min(100, Math.round((total / maxModel) * 100))) : 0;
-          const prov = String(m.provider || "—");
-          return `<div class="dist-row" style="--bh:${hashHue(prov)}">
-            <div class="dist-top">
-              <div class="dist-name">
-                ${avatarHtml(prov)}
-                <span class="name-ellipsis" title="${esc(m.model || "")}">${esc(m.model || "—")}</span>
-              </div>
-              <div class="dist-val">
-                <span class="dist-tokens">${esc(fmtNum(total))}</span>
-                <span class="dist-cost">${esc(fmtUsd(m.costUsd))}</span>
-              </div>
-            </div>
-            <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
-          </div>`;
-        })
-        .join("")}</div>`
-    : `<div class="dash">—</div>`;
-
-  const projectRows = byProject.slice(0, 8);
-  const maxProject = Math.max(1, ...projectRows.map((p) => num(p.totalTokens)));
-  const projectHtml = projectRows.length
-    ? `<div class="dist-list">${projectRows
-        .map((p) => {
-          const total = num(p.totalTokens);
-          const pct = total > 0 ? Math.max(2, Math.min(100, Math.round((total / maxProject) * 100))) : 0;
-          const label = p.project || (p.cwd ? String(p.cwd).split(/[\\/]/).filter(Boolean).pop() : "") || "—";
-          return `<div class="dist-row" style="--bh:${hashHue(label)}">
-            <div class="dist-top">
-              <div class="dist-name">
-                ${avatarHtml(label)}
-                <span class="name-ellipsis" title="${esc(label)}">${esc(label)}</span>
-              </div>
-              <div class="dist-val">
-                <span class="dist-tokens">${esc(fmtNum(total))}</span>
-                <span class="dist-cost">${esc(fmtUsd(p.costUsd))}</span>
-              </div>
-            </div>
-            <div class="bar-track"><div class="bar-fill" style="width:${pct}%"></div></div>
-          </div>`;
-        })
-        .join("")}</div>`
-    : `<div class="dash">—</div>`;
+  const modelHtml = distListHtml(byModel, (m) => ({
+    label: m.model || "—",
+    avatar: String(m.provider || "—"),
+    title: m.model || "",
+  }));
+  const projectHtml = distListHtml(byProject, (p) => {
+    const label = p.project || (p.cwd ? String(p.cwd).split(/[\\/]/).filter(Boolean).pop() : "") || "—";
+    return { label, avatar: label, title: label };
+  });
 
   const recentRows = recent.slice(0, 15);
   const recentHtml = recentRows.length
@@ -1183,34 +1085,29 @@ function mountChart() {
   const host = $("chart-host");
   if (!host) return;
   const wrap = host.closest(".chart-wrap") || host.parentElement;
+  let svgEl = null;
   const paint = (width) => {
-    const W = Math.max(240, Math.round(width || 0));
-    if (W === chartWidth && host.firstChild) return;
-    chartWidth = W;
-    const series = Array.isArray(state.stats?.series) ? state.stats.series : [];
-    const layout = buildChartSvg(series, W);
+    const layout = buildChartSvg(state.stats?.series || [], width);
+    if (layout.geom.width === chartWidth && host.firstChild) return;
+    chartWidth = layout.geom.width;
     host.innerHTML = layout.svg;
+    svgEl = host.firstElementChild;
     chartGeom = layout.geom;
     if (state.chartHover && Number.isFinite(state.chartHover.idx)) {
       setChartHover(state.chartHover.idx, state.chartHover.clientX, state.chartHover.clientY);
     }
   };
-  const measure = () => (wrap ? wrap.clientWidth : host.clientWidth) || 0;
-  paint(measure() || 800);
-  if (typeof ResizeObserver === "function") {
-    chartObserver = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        const w = entry.contentRect?.width || 0;
-        if (w > 0) paint(w);
-      }
-    });
-    chartObserver.observe(wrap || host);
-  }
+  paint((wrap ? wrap.clientWidth : host.clientWidth) || 0);
+  chartObserver = new ResizeObserver((entries) => {
+    for (const entry of entries) {
+      const w = entry.contentRect?.width || 0;
+      if (w > 0) paint(w);
+    }
+  });
+  chartObserver.observe(wrap || host);
   host.addEventListener("mousemove", (ev) => {
-    if (!chartGeom) return;
-    const svg = host.querySelector("svg");
-    if (!svg) return;
-    const rect = svg.getBoundingClientRect();
+    if (!chartGeom || !svgEl) return;
+    const rect = svgEl.getBoundingClientRect();
     if (!rect.width) return;
     const svgX = ((ev.clientX - rect.left) / rect.width) * chartGeom.width;
     const idx = Math.floor((svgX - chartGeom.left) / chartGeom.slot);
@@ -1250,28 +1147,34 @@ function providerListHtml() {
   });
   if (!filtered.length) return `<div class="dash">—</div>`;
   const defProv = state.config?.defaultProvider || "";
-  if (state.providerFilter === "all" && !q) {
-    const groups = [
-      { label: "已就绪", list: filtered.filter((p) => p.available) },
-      { label: "自定义", list: filtered.filter((p) => !p.available && isCustomProvider(p)) },
-      { label: "全部内置", list: filtered.filter((p) => !p.available && !isCustomProvider(p)) },
-    ].filter((g) => g.list.length > 0);
-    return groups
-      .map(
-        (g) =>
-          `<div class="prov-group"><span class="group-label">${g.label}</span>${g.list
-            .map((p) => provItemHtml(p, defProv))
-            .join("")}</div>`
-      )
-      .join("");
+  if (state.providerFilter !== "all" || q) {
+    return filtered.map((p) => provItemHtml(p, defProv)).join("");
   }
-  return filtered.map((p) => provItemHtml(p, defProv)).join("");
+  const groups = [
+    { label: "已就绪", list: [] },
+    { label: "自定义", list: [] },
+    { label: "全部内置", list: [] },
+  ];
+  for (const p of filtered) {
+    if (p.available) groups[0].list.push(p);
+    else if (isCustomProvider(p)) groups[1].list.push(p);
+    else groups[2].list.push(p);
+  }
+  return groups
+    .filter((g) => g.list.length > 0)
+    .map(
+      (g) =>
+        `<div class="prov-group"><span class="group-label">${g.label}</span>${g.list
+          .map((p) => provItemHtml(p, defProv))
+          .join("")}</div>`
+    )
+    .join("");
 }
 
 function modelListHtml(entry) {
   if (!entry) return `<div class="dash">—</div>`;
   const q = state.modelSearch.trim().toLowerCase();
-  const models = Array.isArray(entry.models) ? entry.models : [];
+  const models = entry.models || [];
   const filtered = q
     ? models.filter((m) => `${m.id} ${m.name || ""}`.toLowerCase().includes(q))
     : models;
@@ -1280,10 +1183,9 @@ function modelListHtml(entry) {
   const isDefProv = cfg.defaultProvider === entry.id;
   const effDefault = cfg.defaultModel || entry.defaultModel || "";
   const ordered = [...filtered].sort((a, b) => {
-    const aDefault = isDefProv && a.id === effDefault;
-    const bDefault = isDefProv && b.id === effDefault;
-    if (aDefault && !bDefault) return -1;
-    if (bDefault && !aDefault) return 1;
+    const aDef = isDefProv && a.id === effDefault;
+    const bDef = isDefProv && b.id === effDefault;
+    if (aDef !== bDef) return aDef ? -1 : 1;
     return String(a.id || "").localeCompare(String(b.id || ""), undefined, {
       sensitivity: "base",
       numeric: true,
@@ -1460,22 +1362,8 @@ function profilePanelHtml(host = "provider") {
 async function copyProfileText() {
   const el = $("profile-export-text");
   const text = el ? el.value : JSON.stringify(shareableProfile(), null, 2);
-  try {
-    await navigator.clipboard.writeText(text);
-    setToast("已复制", "ok");
-  } catch {
-    if (el) {
-      el.focus();
-      el.select();
-      el.setSelectionRange(0, el.value.length);
-    }
-    try {
-      document.execCommand("copy");
-      setToast("已复制", "ok");
-    } catch {
-      setToast("失败", "err");
-    }
-  }
+  const ok = await copyText(text);
+  setToast(ok ? "已复制" : "失败", ok ? "ok" : "err");
 }
 
 function downloadProfile() {
@@ -1519,7 +1407,7 @@ async function applyImportedProfile() {
   }
   try {
     const data = await callTool("pig_ui_save_config", { modelProfile: parsed });
-    applyConfigData(data);
+    applyPayload(data);
     state.profilePanel = null;
     state.profileImportText = "";
     renderAll();
@@ -1646,28 +1534,23 @@ function configHtml() {
 }
 
 function setChartHover(index, clientX, clientY) {
-  const prev = document.querySelector(".bar-g.hot");
-  if (prev) prev.classList.remove("hot");
+  document.querySelector(".bar-g.hot")?.classList.remove("hot");
   const guide = $("chart-guide");
-  if (guide) guide.classList.remove("visible");
   const tip = $("chart-tip");
-  if (index === null || index === undefined) {
+  guide?.classList.remove("visible");
+  if (index == null) {
     state.chartHover = null;
     if (tip) tip.style.display = "none";
     return;
   }
-  const series = Array.isArray(state.stats?.series) ? state.stats.series : [];
-  const bucket = series[index];
+  const bucket = (state.stats?.series || [])[index];
   const geomBucket = chartGeom?.buckets?.[index];
   if (!bucket || !geomBucket) return;
   state.chartHover = { idx: index, clientX: num(clientX), clientY: num(clientY) };
-  const group = document.querySelector(`.bar-g[data-bucket="${index}"]`);
-  if (group) group.classList.add("hot");
-  if (guide) {
-    guide.setAttribute("x1", String(geomBucket.cx));
-    guide.setAttribute("x2", String(geomBucket.cx));
-    guide.classList.add("visible");
-  }
+  document.querySelector(`.bar-g[data-bucket="${index}"]`)?.classList.add("hot");
+  guide?.setAttribute("x1", String(geomBucket.cx));
+  guide?.setAttribute("x2", String(geomBucket.cx));
+  guide?.classList.add("visible");
   if (!tip) return;
   const inT = num(bucket.inputTokens);
   const outT = num(bucket.outputTokens);
@@ -1695,38 +1578,37 @@ function setChartHover(index, clientX, clientY) {
   tip.style.top = `${Math.round(top)}px`;
 }
 
-function onMainClick(ev) {
-  const el = ev.target?.closest?.("[data-action]");
-  if (!el) return;
-  const action = el.dataset.action;
-  if (action === "tab") {
+function toggleProfilePanel(el, panel) {
+  const host = el.dataset.host || "provider";
+  state.profilePanel =
+    state.profilePanel === panel && state.profilePanelHost === host ? null : panel;
+  state.profilePanelHost = host;
+  rerenderConfig();
+}
+
+const ACTIONS = {
+  tab: (el) => {
     const tab = el.dataset.tab === "config" ? "config" : "stats";
     if (tab === state.tab) return;
     state.tab = tab;
     renderAll();
-    return;
-  }
-  if (action === "open-active") {
+  },
+  "open-active": () => {
     const pid = state.activeStatus?.provider || state.config?.defaultProvider;
     if (pid) state.selectedProviderId = pid;
     state.tab = "config";
     if (!Array.isArray(state.providers)) preloadCatalog();
     renderAll();
-    return;
-  }
-  if (action === "refresh") {
-    refreshAll();
-    return;
-  }
-  if (action === "range") {
+  },
+  refresh: () => refreshAll(),
+  range: (el) => {
     const range = el.dataset.range;
-    if (!RANGES.some((r) => r.id === range) || range === state.range) return;
+    if (!range || range === state.range) return;
     state.range = range;
     renderMain();
     refreshStats(range, { silent: false });
-    return;
-  }
-  if (action === "select-provider") {
+  },
+  "select-provider": (el) => {
     const id = el.dataset.id;
     if (!id) return;
     state.selectedProviderId = id;
@@ -1735,51 +1617,39 @@ function onMainClick(ev) {
     state.secretVisible = false;
     state.customForm = null;
     rerenderConfig();
-    return;
-  }
-  if (action === "prov-filter") {
-    const filter = el.dataset.filter;
-    if (!PROVIDER_FILTERS.some((f) => f.id === filter)) return;
-    state.providerFilter = filter;
+  },
+  "prov-filter": (el) => {
+    state.providerFilter = el.dataset.filter;
     rerenderConfig();
-    return;
-  }
-  if (action === "new-custom") {
+  },
+  "new-custom": () => {
     if (state.customForm?.mode === "create") {
       state.customForm = null;
       rerenderConfig();
     } else {
       openCustomForm("create");
     }
-    return;
-  }
-  if (action === "edit-custom") {
+  },
+  "edit-custom": (el) => {
     const id = el.dataset.id;
     if (id) openCustomForm("edit", id);
-    return;
-  }
-  if (action === "cancel-custom") {
+  },
+  "cancel-custom": () => {
     state.customForm = null;
     rerenderConfig();
-    return;
-  }
-  if (action === "save-custom") {
-    saveCustomProvider();
-    return;
-  }
-  if (action === "delete-custom") {
+  },
+  "save-custom": () => saveCustomProvider(),
+  "delete-custom": (el) => {
     const id = el.dataset.id;
     if (id) deleteCustomProvider(id);
-    return;
-  }
-  if (action === "toggle-secret") {
+  },
+  "toggle-secret": (el) => {
     state.secretVisible = !state.secretVisible;
     const input = $("secret-input");
     if (input) input.type = state.secretVisible ? "text" : "password";
     el.innerHTML = state.secretVisible ? ICON.eyeOff : ICON.eye;
-    return;
-  }
-  if (action === "save-key") {
+  },
+  "save-key": (el) => {
     const id = el.dataset.id;
     const val = String(state.secretDraft || "").trim();
     if (!id) return;
@@ -1788,82 +1658,54 @@ function onMainClick(ev) {
       return;
     }
     setCredential(id, val);
-    return;
-  }
-  if (action === "clear-key") {
+  },
+  "clear-key": (el) => {
     const id = el.dataset.id;
     if (id) setCredential(id, "");
-    return;
-  }
-  if (action === "test-provider") {
-    const id = el.dataset.id;
+  },
+  "test-provider": (el) => {
     const entry = Array.isArray(state.providers)
-      ? state.providers.find((p) => p.id === id)
+      ? state.providers.find((p) => p.id === el.dataset.id)
       : null;
     if (entry) testProvider(entry);
-    return;
-  }
-  if (action === "pick-model") {
-    pickModel(el.dataset.provider, el.dataset.model);
-    return;
-  }
-  if (action === "effort") {
+  },
+  "pick-model": (el) => pickModel(el.dataset.provider, el.dataset.model),
+  effort: (el) => {
     const value = el.dataset.value;
     if (!value || value === state.config?.reasoningEffort) return;
     saveConfigPatch({ reasoningEffort: value });
-    return;
-  }
-  if (action === "edit-mode") {
+  },
+  "edit-mode": (el) => {
     const mode = el.dataset.mode;
     if (!mode || mode === (state.config?.antigravityCodeEdit?.mode || "ask")) return;
     saveConfigPatch({ antigravityCodeEdit: { mode } });
-    return;
-  }
-  if (action === "toggle-unrestricted") {
-    saveConfigPatch({ allowUnrestricted: !state.config?.allowUnrestricted });
-    return;
-  }
-  if (action === "toggle-auto-update") {
-    saveConfigPatch({ autoUpdate: state.config?.autoUpdate === false });
-    return;
-  }
-  if (action === "profile-export") {
-    const host = el.dataset.host || "provider";
-    state.profilePanel =
-      state.profilePanel === "export" && state.profilePanelHost === host ? null : "export";
-    state.profilePanelHost = host;
-    rerenderConfig();
-    return;
-  }
-  if (action === "profile-import") {
-    const host = el.dataset.host || "provider";
-    state.profilePanel =
-      state.profilePanel === "import" && state.profilePanelHost === host ? null : "import";
-    state.profilePanelHost = host;
-    rerenderConfig();
-    return;
-  }
-  if (action === "profile-close") {
+  },
+  "toggle-unrestricted": () =>
+    saveConfigPatch({ allowUnrestricted: !state.config?.allowUnrestricted }),
+  "toggle-auto-update": () => saveConfigPatch({ autoUpdate: state.config?.autoUpdate === false }),
+  "profile-export": (el) => toggleProfilePanel(el, "export"),
+  "profile-import": (el) => toggleProfilePanel(el, "import"),
+  "profile-close": () => {
     state.profilePanel = null;
     rerenderConfig();
-    return;
-  }
-  if (action === "profile-copy") {
-    copyProfileText();
-    return;
-  }
-  if (action === "profile-download") {
-    downloadProfile();
-    return;
-  }
-  if (action === "profile-pick-file") {
-    $("profile-file")?.click();
-    return;
-  }
-  if (action === "profile-apply") {
-    applyImportedProfile();
-  }
-}
+  },
+  "profile-copy": () => copyProfileText(),
+  "profile-download": () => downloadProfile(),
+  "profile-pick-file": () => $("profile-file")?.click(),
+  "profile-apply": () => applyImportedProfile(),
+  "toggle-update-bar": () => {
+    state.updateBarOpen = !state.updateBarOpen;
+    renderChrome();
+  },
+  "check-update": () => checkUpdateManual(),
+  "apply-update": () => applyUpdateNow(),
+  "update-open-repo": () => openUpdateRepo(),
+  "update-copy-cmd": () => copyUpdateCommand(),
+  "update-close-bar": () => {
+    state.updateBarOpen = false;
+    renderChrome();
+  },
+};
 
 function onInput(ev) {
   const target = ev.target;
@@ -1925,38 +1767,9 @@ function onKeydown(ev) {
 
 function wireEvents() {
   document.addEventListener("click", (ev) => {
-    if (ev.target?.closest?.("#app-main")) {
-      onMainClick(ev);
-      return;
-    }
     const el = ev.target?.closest?.("[data-action]");
     if (!el) return;
-    const action = el.dataset.action;
-    if (action === "tab") {
-      const tab = el.dataset.tab === "config" ? "config" : "stats";
-      if (tab !== state.tab) {
-        state.tab = tab;
-        renderAll();
-      }
-    } else if (action === "refresh") {
-      refreshAll();
-    } else if (action === "open-active") {
-      onMainClick(ev);
-    } else if (action === "toggle-update-bar") {
-      state.updateBarOpen = !state.updateBarOpen;
-      renderChrome();
-    } else if (action === "check-update") {
-      checkUpdateManual();
-    } else if (action === "apply-update") {
-      applyUpdateNow();
-    } else if (action === "update-open-repo") {
-      openUpdateRepo();
-    } else if (action === "update-copy-cmd") {
-      copyUpdateCommand();
-    } else if (action === "update-close-bar") {
-      state.updateBarOpen = false;
-      renderChrome();
-    }
+    ACTIONS[el.dataset.action]?.(el, ev);
   });
   document.addEventListener("input", onInput);
   document.addEventListener("change", onChange);
@@ -1967,10 +1780,6 @@ function applyHostContext(ctx) {
   if (!ctx) return;
   try {
     if (ctx.theme) applyDocumentTheme(ctx.theme);
-  } catch {
-    // ignore
-  }
-  try {
     if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   } catch {
     // ignore
@@ -1999,7 +1808,7 @@ app.ontoolresult = (result) => {
   const sc = result?.structuredContent;
   if (!sc || typeof sc !== "object") return;
   if (sc.initialTab !== undefined || (sc.stats && sc.config && sc.activeProviderStatus)) {
-    applyDashboard(sc);
+    applyPayload(sc, { dashboard: true });
   }
 };
 
