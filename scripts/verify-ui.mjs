@@ -18,7 +18,6 @@ const committedHtml = path.join(
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pig-verify-ui-"));
 const tmpOut = path.join(tmpDir, "dashboard-app.html");
-let exitCode = 0;
 
 try {
   execFileSync(process.execPath, [buildScript, "--out", tmpOut], {
@@ -36,13 +35,11 @@ try {
       "UI bundle mismatch: plugins/pig-ravity/server/dashboard-app.html does not match a fresh build."
     );
     console.error("Please run `npm run build:ui` to regenerate it, then re-run this check.");
-    exitCode = 1;
+    process.exitCode = 1;
   }
 } catch (err) {
   console.error(`UI bundle verification failed: ${err.message}`);
-  exitCode = 1;
+  process.exitCode = 1;
 } finally {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
-
-process.exit(exitCode);

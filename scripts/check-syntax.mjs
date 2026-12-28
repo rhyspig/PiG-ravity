@@ -17,7 +17,9 @@ const SCAN_DIRS = [
 const SKIP_DIRS = new Set(["node_modules", ".git"]);
 
 function collectJsFiles(dir, out) {
-  if (!fs.existsSync(dir)) return;
+  if (!fs.existsSync(dir)) {
+    throw new Error(`scan directory does not exist: ${dir}`);
+  }
   const entries = fs.readdirSync(dir, { withFileTypes: true });
   for (const entry of entries) {
     const fullPath = path.join(dir, entry.name);
@@ -32,7 +34,7 @@ function collectJsFiles(dir, out) {
 
 const files = [];
 for (const rel of SCAN_DIRS) {
-  collectJsFiles(path.join(repoRoot, ...rel.split("/")), files);
+  collectJsFiles(path.join(repoRoot, rel), files);
 }
 files.sort();
 
@@ -40,7 +42,7 @@ const failures = [];
 for (const file of files) {
   const res = spawnSync(process.execPath, ["--check", file], { encoding: "utf8" });
   if (res.status !== 0) {
-    failures.push({ file, stderr: (res.stderr || "").trim() });
+    failures.push({ file, stderr: res.stderr.trim() });
   }
 }
 

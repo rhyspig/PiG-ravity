@@ -2,24 +2,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+const isPlainObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+
 /**
  * Deep-merge user config over defaults: keep every existing user value while
  * filling in any newly-added default fields.
  */
 export function deepMergeDefaults(defaults, user) {
   if (user === null || user === undefined) return defaults;
-  if (typeof user !== "object" || Array.isArray(user)) return user;
+  if (!isPlainObj(user)) return user;
   const out = { ...defaults };
   for (const [key, value] of Object.entries(user)) {
-    const base = defaults && typeof defaults === "object" ? defaults[key] : undefined;
-    if (
-      value !== null &&
-      typeof value === "object" &&
-      !Array.isArray(value) &&
-      base !== null &&
-      typeof base === "object" &&
-      !Array.isArray(base)
-    ) {
+    const base = isPlainObj(defaults) ? defaults[key] : undefined;
+    if (isPlainObj(value) && isPlainObj(base)) {
       out[key] = deepMergeDefaults(base, value);
     } else {
       out[key] = value;
@@ -45,7 +40,7 @@ export function mergeConfigFiles(srcDefaultPath, dstUserPath) {
   if (fs.existsSync(dstUserPath)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(dstUserPath, "utf8"));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      if (isPlainObj(parsed)) {
         user = parsed;
       } else {
         console.error(
@@ -70,11 +65,7 @@ export function mergeConfigFiles(srcDefaultPath, dstUserPath) {
   try {
     fs.renameSync(tmpPath, dstUserPath);
   } catch (err) {
-    try {
-      fs.rmSync(tmpPath, { force: true });
-    } catch {
-      /* ignore cleanup failure */
-    }
+    fs.rmSync(tmpPath, { force: true, maxRetries: 2 });
     throw err;
   }
   return merged;
