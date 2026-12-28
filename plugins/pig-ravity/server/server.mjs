@@ -38,6 +38,7 @@ import {
   waitForActiveWorkersShutdown,
 } from "./worker.mjs";
 import {
+  UPDATE_CACHE_TTL_MS,
   applyPluginUpdate,
   checkForPluginUpdate,
   getCachedUpdateStatus,
@@ -562,6 +563,20 @@ export async function executeToolCall(
     importProfile: deps?.importShareableModelConfig || importShareableModelConfig,
   };
 
+  const cachedUpdate = () =>
+    fns.getCachedUpdate({ pluginRoot: PLUGIN_INSTALL_ROOT, stateRoot });
+  const triggerBgUpdateIfStale = (cachedStatus, pluginCfg) => {
+    if (cachedStatus && !cachedStatus.stale) return;
+    Promise.resolve(
+      fns.checkForUpdate({
+        pluginRoot: PLUGIN_INSTALL_ROOT,
+        stateRoot,
+        autoUpdate: Boolean(pluginCfg.autoUpdate),
+        logger: activeLogger,
+      })
+    ).catch(() => {});
+  };
+
   try {
     if (name === "pig_list_providers") {
       const pluginCfg = fns.loadConfig(configPath);
@@ -640,15 +655,14 @@ export async function executeToolCall(
         stateRoot,
         deps,
       });
+      const updateStatus = cachedUpdate();
+      triggerBgUpdateIfStale(updateStatus, pluginCfg);
       const structuredContent = {
         initialTab: tab,
         stats,
         config: pluginCfg,
         activeProviderStatus,
-        updateStatus: fns.getCachedUpdate({
-          pluginRoot: PLUGIN_INSTALL_ROOT,
-          stateRoot,
-        }),
+        updateStatus,
         activeRuns: fns.getActiveRuns(),
       };
       activeLogger.info("tool.pig_dashboard", {
@@ -675,8 +689,6 @@ export async function executeToolCall(
       const range = VALID_RANGES.includes(a.range) ? a.range : "30d";
       const includeCatalog = a.includeCatalog !== false;
       const forceRefreshEnv = a.forceRefreshEnv === true;
-      const cachedUpdate = () =>
-        fns.getCachedUpdate({ pluginRoot: PLUGIN_INSTALL_ROOT, stateRoot });
       const pluginCfg = fns.loadConfig(configPath);
       const stats = fns.aggregateStats(stateRoot, { range });
       const payload = {
@@ -715,20 +727,8 @@ export async function executeToolCall(
         }
       } else {
         payload.updateStatus = cachedUpdate();
-        if (!payload.updateStatus && a.applyUpdate !== true) {
-          // Trigger a silent, non-blocking background check to warm the cache
-          try {
-            Promise.resolve(
-              fns.checkForUpdate({
-                pluginRoot: PLUGIN_INSTALL_ROOT,
-                stateRoot,
-                autoUpdate: Boolean(pluginCfg.autoUpdate),
-                logger: activeLogger,
-              })
-            ).catch(() => {});
-          } catch {
-            // ignore
-          }
+        if (a.applyUpdate !== true) {
+          triggerBgUpdateIfStale(payload.updateStatus, pluginCfg);
         }
       }
       if (includeCatalog) {
@@ -1048,6 +1048,48 @@ export function createPigMcpServer(opts = {}) {
   return server;
 }
 
+export function scheduleBackgroundUpdateChecks({
+  pluginRoot = PLUGIN_INSTALL_ROOT,
+  stateRoot = STATE_ROOT,
+  configPath = CONFIG_PATH,
+  logger = null,
+  initialDelayMs = 5000,
+  intervalMs = UPDATE_CACHE_TTL_MS,
+  loadConfigFn = loadPluginConfig,
+  checkForUpdateFn = checkForPluginUpdate,
+} = {}) {
+  let inFlight = false;
+
+  const runCheck = () => {
+    if (inFlight) return;
+    inFlight = true;
+    Promise.resolve()
+      .then(() => {
+        const cfg = loadConfigFn(configPath) || {};
+        return checkForUpdateFn({
+          pluginRoot,
+          stateRoot,
+          autoUpdate: Boolean(cfg.autoUpdate),
+          logger,
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        inFlight = false;
+      });
+  };
+
+  const initialTimer = setTimeout(runCheck, initialDelayMs);
+  initialTimer.unref();
+  const intervalTimer = setInterval(runCheck, intervalMs);
+  intervalTimer.unref();
+
+  return function stop() {
+    clearTimeout(initialTimer);
+    clearInterval(intervalTimer);
+  };
+}
+
 const isMainEntry =
   typeof process.argv[1] === "string" &&
   path.resolve(process.argv[1]) === __filename;
@@ -1061,10 +1103,12 @@ if (isMainEntry) {
   });
 
   let shuttingDown = false;
+  let stopUpdateScheduler = null;
   const gracefulShutdown = async (sig) => {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info("server.signal", { sig });
+    stopUpdateScheduler?.();
     try {
       abortAllActiveWorkers(sig);
       await waitForActiveWorkersShutdown(5000);
@@ -1094,4 +1138,5 @@ if (isMainEntry) {
   });
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  stopUpdateScheduler = scheduleBackgroundUpdateChecks({ logger });
 }

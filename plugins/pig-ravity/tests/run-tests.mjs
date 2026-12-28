@@ -88,6 +88,7 @@ import {
   DASHBOARD_APP_URI,
   executeToolCall,
   getToolDefinitions,
+  scheduleBackgroundUpdateChecks,
   validateToolArgs,
 } from "../server/server.mjs";
 import { mergeConfigFiles } from "../../../scripts/merge-config.mjs";
@@ -3967,6 +3968,157 @@ await test("fs-utils helpers and pruneOldFiles retain newest files by mtime", ()
       "ignore.txt",
     ]);
   });
+});
+
+// ===========================================================================
+// 8e. stale update-cache re-check in UI tools + background update scheduler
+// ===========================================================================
+
+await test("stale update cache re-checks in UI tools and background scheduler ticks/stops", async () => {
+  const tmp = mkTmp("pig-update-stale-");
+  const stateRoot = mkTmp("pig-update-stale-state-");
+  const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const waitFor = async (predicate, timeoutMs = 3000) => {
+    const startedAt = Date.now();
+    while (!predicate()) {
+      if (Date.now() - startedAt > timeoutMs) {
+        throw new Error("timed out waiting for expected background update check");
+      }
+      await delay(5);
+    }
+  };
+  try {
+    const cfgPath = path.join(tmp, "config.json");
+    const writeCfg = (autoUpdate) => {
+      fs.writeFileSync(cfgPath, JSON.stringify({ autoUpdate }, null, 2), "utf8");
+      return loadPluginConfig(cfgPath);
+    };
+    const fakeStatusModels = {
+      getProviders: () => [],
+      getProvider: () => null,
+    };
+
+    // (a) pig_dashboard / pig_ui_get_state must re-check when cache is missing or stale,
+    //     and must stay silent when the cache is still fresh.
+    const toolCases = [
+      { cached: { cached: true, stale: true }, autoUpdate: true, expectTrigger: true },
+      { cached: null, autoUpdate: true, expectTrigger: true },
+      { cached: null, autoUpdate: false, expectTrigger: true },
+      { cached: { cached: true, stale: false }, autoUpdate: true, expectTrigger: false },
+    ];
+    for (const { cached, autoUpdate, expectTrigger } of toolCases) {
+      for (const tool of ["pig_dashboard", "pig_ui_get_state"]) {
+        const checks = [];
+        const cfg = writeCfg(autoUpdate);
+        const res = await executeToolCall(
+          tool,
+          tool === "pig_ui_get_state" ? { includeCatalog: false } : {},
+          {
+            stateRoot,
+            configPath: cfgPath,
+            logger: silentLogger,
+            deps: {
+              loadPluginConfig: () => cfg,
+              getPiModels: async () => fakeStatusModels,
+              getCachedUpdateStatus: () => cached,
+              checkForPluginUpdate: (opts) => {
+                checks.push(opts);
+                return Promise.resolve({ ok: true });
+              },
+            },
+          }
+        );
+        await delay(0);
+        assert.deepEqual(
+          res.structuredContent.updateStatus,
+          cached,
+          `${tool} must keep returning the cached update status`
+        );
+        if (expectTrigger) {
+          assert.equal(
+            checks.length,
+            1,
+            `${tool} must trigger exactly one background re-check for ${JSON.stringify(cached)}`
+          );
+          assert.equal(checks[0].autoUpdate, autoUpdate);
+          assert.equal(checks[0].stateRoot, stateRoot);
+        } else {
+          assert.equal(
+            checks.length,
+            0,
+            `${tool} must not re-check while cache is fresh`
+          );
+        }
+      }
+    }
+
+    // (b) scheduleBackgroundUpdateChecks: initial delay, periodic ticks, stop().
+    const schedCfgPath = path.join(tmp, "sched-config.json");
+    const pluginRoot = path.join(tmp, "install");
+    fs.writeFileSync(schedCfgPath, JSON.stringify({ autoUpdate: true }, null, 2), "utf8");
+    const schedChecks = [];
+    const stop = scheduleBackgroundUpdateChecks({
+      pluginRoot,
+      stateRoot,
+      configPath: schedCfgPath,
+      logger: silentLogger,
+      initialDelayMs: 20,
+      intervalMs: 40,
+      loadConfigFn: loadPluginConfig,
+      checkForUpdateFn: (opts) => {
+        schedChecks.push(opts);
+        return Promise.resolve(null);
+      },
+    });
+    assert.equal(schedChecks.length, 0, "first check must wait for initialDelayMs");
+
+    await waitFor(() => schedChecks.length >= 1);
+    assert.equal(schedChecks[0].pluginRoot, pluginRoot);
+    assert.equal(schedChecks[0].stateRoot, stateRoot);
+    assert.equal(schedChecks[0].autoUpdate, true);
+
+    // Periodic ticks keep firing and re-read the latest autoUpdate flag each time.
+    await waitFor(() => schedChecks.length >= 3);
+    fs.writeFileSync(schedCfgPath, JSON.stringify({ autoUpdate: false }, null, 2), "utf8");
+    await waitFor(() => schedChecks.some((c) => c.autoUpdate === false));
+
+    stop();
+    const countAfterStop = schedChecks.length;
+    await delay(120);
+    assert.equal(
+      schedChecks.length,
+      countAfterStop,
+      "stop() must clear both timers so no further checks fire"
+    );
+
+    // Rejected checks are swallowed and reset the in-flight guard so ticks continue.
+    const errorChecks = [];
+    const stopErrorScheduler = scheduleBackgroundUpdateChecks({
+      pluginRoot,
+      stateRoot,
+      configPath: schedCfgPath,
+      logger: silentLogger,
+      initialDelayMs: 5,
+      intervalMs: 10,
+      loadConfigFn: () => ({ autoUpdate: true }),
+      checkForUpdateFn: () => {
+        errorChecks.push(1);
+        return Promise.reject(new Error("boom"));
+      },
+    });
+    await waitFor(() => errorChecks.length >= 2);
+    stopErrorScheduler();
+    const errorCountAfterStop = errorChecks.length;
+    await delay(60);
+    assert.equal(
+      errorChecks.length,
+      errorCountAfterStop,
+      "stop() must halt future ticks for the rejecting scheduler too"
+    );
+  } finally {
+    rmDir(tmp);
+    rmDir(stateRoot);
+  }
 });
 
 console.log(`\nAll ${passed} PiG-ravity test suites finished (exitCode=${process.exitCode ?? 0}).`);
