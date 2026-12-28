@@ -152,6 +152,7 @@ deploy_file "${PLUGIN_SRC}/rules/AGENTS.md" "${PLUGIN_TARGET}/rules/AGENTS.md"
 for srv_file in \
   package.json \
   package-lock.json \
+  fs-utils.mjs \
   logger.mjs \
   credentials.mjs \
   config.mjs \

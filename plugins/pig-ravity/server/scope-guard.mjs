@@ -2,9 +2,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { IS_CASE_INSENSITIVE_FS, canonicalRealpath } from "./fs-utils.mjs";
 
-export const IS_CASE_INSENSITIVE =
-  process.platform === "win32" || process.platform === "darwin";
+export const IS_CASE_INSENSITIVE = IS_CASE_INSENSITIVE_FS;
+export { canonicalRealpath };
 
 function compareKey(p) {
   const s = String(p ?? "");
@@ -14,34 +15,6 @@ function compareKey(p) {
 export function normalizeRelPath(p) {
   if (typeof p !== "string") return "";
   return p.trim().replaceAll("\\", "/").replace(/^\.\//, "");
-}
-
-/**
- * Resolve a path to its canonical real path, walking up to the nearest existing
- * ancestor when the target itself does not exist yet. Prevents symlink escapes.
- */
-export function canonicalRealpath(targetPath) {
-  const resolved = path.resolve(targetPath);
-  try {
-    return fs.realpathSync.native(resolved);
-  } catch {
-    // fall through to ancestor walk
-  }
-  const tail = [];
-  let cur = resolved;
-  for (let i = 0; i < 512; i++) {
-    const parent = path.dirname(cur);
-    if (parent === cur) return resolved;
-    tail.unshift(path.basename(cur));
-    cur = parent;
-    try {
-      const realParent = fs.realpathSync.native(cur);
-      return tail.length > 0 ? path.join(realParent, ...tail) : realParent;
-    } catch {
-      // keep walking up
-    }
-  }
-  return resolved;
 }
 
 function hashFileSafe(absPath) {

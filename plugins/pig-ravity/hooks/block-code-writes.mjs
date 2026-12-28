@@ -3,6 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  IS_CASE_INSENSITIVE_FS,
+  canonicalRealpath,
+  writeFileAtomicSync,
+} from "../server/fs-utils.mjs";
+
+export { canonicalRealpath };
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -10,31 +17,6 @@ const PLUGIN_ROOT = path.resolve(__dirname, "..");
 const CONFIG_PATH = path.join(PLUGIN_ROOT, "config.json");
 const STATE_ROOT = process.env.PIG_STATE_DIR || path.join(PLUGIN_ROOT, "state");
 const TURN_APPROVAL_TTL_MS = 3 * 60 * 1000;
-const IS_CASE_INSENSITIVE = process.platform === "win32" || process.platform === "darwin";
-
-export function canonicalRealpath(p) {
-  if (typeof p !== "string" || !p.trim()) return "";
-  const abs = path.resolve(p);
-  try {
-    return fs.realpathSync.native(abs);
-  } catch {
-    // path does not exist yet: resolve nearest existing ancestor and append remaining segments
-  }
-  const tail = [];
-  let cur = abs;
-  while (true) {
-    const parent = path.dirname(cur);
-    if (parent === cur) return abs;
-    tail.unshift(path.basename(cur));
-    cur = parent;
-    try {
-      const realParent = fs.realpathSync.native(cur);
-      return path.join(realParent, ...tail);
-    } catch {
-      // keep walking up
-    }
-  }
-}
 
 export function loadEditGuardConfig(configPath = CONFIG_PATH) {
   const defaults = { mode: "ask" };
@@ -63,7 +45,7 @@ function normalizePath(p) {
   const real = canonicalRealpath(p);
   if (!real) return "";
   const norm = real.replaceAll("\\", "/");
-  return IS_CASE_INSENSITIVE ? norm.toLowerCase() : norm;
+  return IS_CASE_INSENSITIVE_FS ? norm.toLowerCase() : norm;
 }
 
 export function isPluginSelfPath(targetPath, pluginRoot = PLUGIN_ROOT) {
@@ -156,21 +138,6 @@ export function hasTurnApproval(payload, nowMs = Date.now()) {
     return nowMs - approvedAtMs >= 0 && nowMs - approvedAtMs <= TURN_APPROVAL_TTL_MS;
   } catch {
     return false;
-  }
-}
-
-function writeFileAtomicSync(filePath, content) {
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-  try {
-    fs.writeFileSync(tmpPath, content, "utf8");
-    fs.renameSync(tmpPath, filePath);
-  } catch (err) {
-    try {
-      fs.rmSync(tmpPath, { force: true });
-    } catch {
-      // ignore tmp cleanup failure
-    }
-    throw err;
   }
 }
 

@@ -115,6 +115,7 @@ Deploy-File (Join-Path $PluginSrc "rules\AGENTS.md") (Join-Path $PluginTarget "r
 foreach ($srvFile in @(
     "package.json",
     "package-lock.json",
+    "fs-utils.mjs",
     "logger.mjs",
     "credentials.mjs",
     "config.mjs",
