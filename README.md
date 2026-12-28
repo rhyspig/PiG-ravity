@@ -87,7 +87,7 @@ chmod +x ./install.sh
 | **多供应商模型适配** | 支持 43+ Pi-AI 内置供应商，并可添加自定义 OpenAI / Anthropic / Google 兼容端点；默认供应商与模型在面板中配置，不绑定任何单一供应商。 |
 | **本地调用统计与可视化** | 按 24h / 7d / 30d / 全部区间展示调用次数、Token 用量、成功率、按模型与项目分布，以及基于本地价格的费用估算；数据仅保存在本地。 |
 | **作用域隔离与只读保护** | `read_only` 模式仅挂载 `read` / `grep` / `find` / `ls` 四个只读工具，不挂载 shell；写任务通过 `allowed_files` 白名单事前拦截配合 Git 快照事后回滚，限制修改范围。 |
-| **增量符号索引（Repo Map）** | 按 `mtime` 增量解析多语言导出符号与目录结构，遵循 `.gitignore`，不调用大模型；索引数据存放在项目根目录的 `.pig-ravity/`。索引为空时返回 `status=EMPTY`，由宿主模型按任务复杂度决定是否传入 `generate: true` 生成。 |
+| **增量符号索引（Repo Map）** | 按 `mtime` 增量解析多语言导出符号与目录结构，遵循 `.gitignore`，不调用大模型；索引数据存放在项目根目录的 `.pig-ravity/`。索引为空时返回 `status=EMPTY`，不论项目大小均由 Antigravity 调用 `ask_question` 工具向用户询问是否建立索引，确认后传入 `generate: true` 生成。 |
 | **GitHub 自动更新** | 以 GitHub 仓库作为唯一更新源，支持后台周期性检测并自动更新，也可在面板中手动触发；更新过程保留用户已有配置与凭据。 |
 
 ---

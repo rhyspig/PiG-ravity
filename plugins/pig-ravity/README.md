@@ -11,6 +11,6 @@ Antigravity 默认启用的单插件包：**Antigravity 负责规划、拆解与
 - **只读模式不挂载 shell**：`read_only: true` 仅挂载 `read` / `grep` / `find` / `ls`，不挂载 shell，适用于代码审查与只读调研。
 - **写任务作用域约束**：`allowed_files` 白名单事前拦截配合 Git 快照事后回滚（覆盖越界写入与重命名逃逸）；限制步数与超时；禁止执行器运行 `git commit` / `git push`；支持 `session_id` 多轮返工。
 - **生命周期同步**：`pig_run` 前台同步执行，Antigravity 停止时同步中止执行器与子进程。
-- **项目级增量符号索引（`pig_repo_map`）**：不调用大模型，遵循 `.gitignore`，按 `mtime` 增量提取多语言导出符号与目录结构。索引缓存存放在项目根目录的 `.pig-ravity/` 中（自动写入 `.git/info/exclude`）。索引为空时返回 `status=EMPTY`，由宿主模型按任务复杂度决定是否传入 `generate: true` 生成。
+- **项目级增量符号索引（`pig_repo_map`）**：不调用大模型，遵循 `.gitignore`，按 `mtime` 增量提取多语言导出符号与目录结构。索引缓存存放在项目根目录的 `.pig-ravity/` 中（自动写入 `.git/info/exclude`）。索引为空时返回 `status=EMPTY`，不论项目大小均由 Antigravity 调用 `ask_question` 工具向用户询问是否建立索引，确认后传入 `generate: true` 生成。
 - **GitHub 自动更新**：以 GitHub 仓库作为唯一更新源，支持后台周期性检测自动更新（`autoUpdate` 默认开启）与面板手动触发；更新时保留用户 `config.json` 与 `state/credentials.json`。
 - **协作规范与写入拦截**：`rules/AGENTS.md` 精简规范 + 零代码红线 Hook（`ask` / `strict` / `allow`）。

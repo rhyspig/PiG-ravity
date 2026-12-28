@@ -11,7 +11,7 @@
 - 若返回 `NO_PROVIDER_CONFIGURED` 或缺少 API Key，立即调用 `pig_dashboard({ tab: "config" })` 引导用户在图形化界面完成配置。
 
 ## 3. 派发约束
-- 拆解任务或进入陌生仓库先调用 `pig_repo_map` 获取目录骨架与导出符号，锁定 `allowed_files` 与符号位置，避免逐文件通读。符号索引存放在项目根目录的 `.pig-ravity/` 中；若返回 `status=EMPTY`，由 Antigravity 根据当前任务复杂度自主决定是否传入 `generate: true` 生成索引（仅涉及单个文件的简单任务无需生成）。
+- 拆解任务或进入陌生仓库先调用 `pig_repo_map` 获取目录骨架与导出符号，锁定 `allowed_files` 与符号位置，避免逐文件通读。符号索引存放在项目根目录的 `.pig-ravity/` 中；不论项目大小，若返回 `status=EMPTY`，必须立即调用 Antigravity 的 `ask_question` 工具向用户发起询问是否需要建立项目索引；用户确认后再传入 `generate: true` 生成索引，用户拒绝则本次不生成并继续任务。
 - 非只读任务必传 `allowed_files` 白名单（工具层拦截 + Git 事后回滚）；只读任务必传 `read_only: true`（仅挂载 `read`/`grep`/`find`/`ls`，不挂载 shell）。
 - 思考强度由 Antigravity 按任务自主选档：`off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max`（自动按所选模型支持档位钳位；用户显式指定优先）。
 - 每次只派单一明确微指令（精确到文件、符号与验收命令）；返工传上次 `session_id` 续聊；严禁让执行器执行 `git commit` / `git push`。

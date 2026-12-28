@@ -2368,6 +2368,8 @@ await test("generateRepoMap stays EMPTY on demand, creates cache only with gener
     // Empty project: default call returns EMPTY and must not create .pig-ravity/.
     const empty = await generateRepoMap({ cwd: tmp, stateRoot });
     assert.match(empty.text, /status=EMPTY/);
+    assert.match(empty.text, /action_required=ASK_USER_VIA_ASK_QUESTION/);
+    assert.match(empty.text, /ask_question/);
     assert.equal(empty.stats.empty, true);
     assert.equal(empty.stats.generated, false);
     assert.equal(fs.existsSync(path.join(tmp, ".pig-ravity")), false);

@@ -363,8 +363,9 @@ export async function generateRepoMap({
       text: [
         `# Repo Map (${emptyLabel})`,
         "status=EMPTY",
+        "action_required=ASK_USER_VIA_ASK_QUESTION",
         `cache=${emptyCacheJson}`,
-        "hint=项目 .pig-ravity 中尚未生成代码地图缓存。请由宿主模型结合当前任务复杂度自主决定是否需要生成；如需生成，请再次调用 pig_repo_map 并传入 generate: true。",
+        "hint=项目 .pig-ravity 中尚未建立代码地图索引。不论项目大小，请立即调用 Antigravity 的 ask_question 工具向用户询问是否需要建立项目索引（选项示例：「(Recommended) 建立索引，后续增量加速」「暂不建立，直接继续任务」）；若用户确认建立，再调用 pig_repo_map 并传入 generate: true；若用户拒绝，则不再生成并直接继续任务。",
         "",
       ].join("\n"),
       stats: {

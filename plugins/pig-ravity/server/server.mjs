@@ -90,7 +90,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "pig_repo_map",
     description:
-      "Fast, zero-LLM incremental repository map (paths + exported classes/functions/interfaces/types, respecting .gitignore). Call before pig_run to locate exact files and symbols without wasting orchestrator tokens.",
+      "Fast, zero-LLM incremental repository map (paths + exported classes/functions/interfaces/types, respecting .gitignore). Call before pig_run to locate exact files and symbols without wasting orchestrator tokens. When it returns status=EMPTY, regardless of project size you MUST first call the host ask_question tool to ask the user whether to build the index, and only pass generate: true after the user confirms.",
     inputSchema: {
       type: "object",
       properties: {
@@ -113,7 +113,7 @@ const TOOL_DEFINITIONS = [
         generate: {
           type: "boolean",
           description:
-            "Set true to generate and persist the index into <project>/.pig-ravity/ when cache is empty.",
+            "Set true (only after the user confirms via ask_question) to generate and persist the index into <project>/.pig-ravity/.",
         },
       },
       required: ["cwd"],
