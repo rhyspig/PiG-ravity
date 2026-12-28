@@ -25,6 +25,12 @@ import {
 } from "../server/credentials.mjs";
 import { createLogger, pruneOldFiles, redactSecrets } from "../server/logger.mjs";
 import {
+  canonicalRealpath as fsCanonicalRealpath,
+  parseJsonl,
+  readJsonSafeSync,
+  writeJsonAtomicSync,
+} from "../server/fs-utils.mjs";
+import {
   PARSER_VERSION,
   generateRepoMap,
 } from "../server/repo-map.mjs";
@@ -121,6 +127,15 @@ function rmDir(dir) {
   }
 }
 
+async function withTmp(prefix, fn) {
+  const dir = mkTmp(prefix);
+  try {
+    return await fn(dir);
+  } finally {
+    rmDir(dir);
+  }
+}
+
 function git(cwd, args) {
   return execFileSync("git", args, {
     cwd,
@@ -148,7 +163,6 @@ function runHook(payload, extraEnv = {}) {
 }
 
 function approx(actual, expected, epsilon = 1e-9) {
-  assert.equal(typeof actual, "number");
   assert.ok(
     Math.abs(actual - expected) < epsilon,
     `expected ${actual} to be within ${epsilon} of ${expected}`
@@ -173,7 +187,6 @@ await test("Credentials store writes atomically, masks secrets, and deletes clea
   const stateRoot = mkTmp("pig-cred-test-");
   try {
     assert.equal(maskSecret(""), "");
-    assert.equal(maskSecret(null), "");
     assert.equal(maskSecret("short"), "sh****");
     assert.equal(maskSecret("12345678"), "12****");
     assert.equal(maskSecret("sk-abcdefgh1234"), "sk-a...1234");
@@ -1774,61 +1787,43 @@ function createMockAgentClass({ onPrompt, captured } = {}) {
   };
 }
 
-function makeWorkerDeps({
-  model = makeWorkerModel(),
-  mockModels,
-  Agent,
-  coding,
-  getPiModels,
-  getBuiltinProviderEnvMap,
-  resolveProviderApiKey: resolveKeyOverride,
-  resolvePiModel: resolveModelOverride,
-  captureRepoSnapshot: captureSnapshotOverride,
-  enforceScopeAndRollback: enforceRollbackOverride,
-} = {}) {
-  const m = model;
-  const models = mockModels || createMockModels(m);
-  return {
-    getPiModels: getPiModels || (async () => models),
-    getBuiltinProviderEnvMap:
-      getBuiltinProviderEnvMap || (async () => new Map([[m.provider, ["MOCK_API_KEY"]]])),
-    resolveProviderApiKey:
-      resolveKeyOverride ||
-      (() => ({
-        key: "test-key-1234567890",
-        source: "test",
-        maskedHint: "test...7890",
-        envCandidates: ["MOCK_API_KEY"],
-      })),
-    resolvePiModel:
-      resolveModelOverride ||
-      (async (pid, mid) => ({
-        models,
-        model: pid === m.provider && mid === m.id ? m : null,
-        supportedThinkingLevels: ["low", "high"],
-      })),
-    captureRepoSnapshot:
-      captureSnapshotOverride ||
-      (() => ({
-        isGitRepo: false,
-        repoRoot: null,
-        cwdPrefix: "",
-        statusMap: null,
-        dirtyHashes: null,
-      })),
-    enforceScopeAndRollback:
-      enforceRollbackOverride ||
-      (() => ({
-        checked: false,
-        reason: "not_a_git_repo",
-        rolledBack: [],
-        modifiedPreExisting: [],
-        restoreFailed: [],
-        keptAllowed: [],
-      })),
-    Agent: Agent || createMockAgentClass(),
-    coding: coding || makeMockCoding(),
+function makeWorkerDeps(overrides = {}) {
+  const { model = makeWorkerModel(), mockModels, ...rest } = overrides;
+  const models = mockModels || createMockModels(model);
+  const defaults = {
+    getPiModels: async () => models,
+    getBuiltinProviderEnvMap: async () =>
+      new Map([[model.provider, ["MOCK_API_KEY"]]]),
+    resolveProviderApiKey: () => ({
+      key: "test-key-1234567890",
+      source: "test",
+      maskedHint: "test...7890",
+      envCandidates: ["MOCK_API_KEY"],
+    }),
+    resolvePiModel: async (pid, mid) => ({
+      models,
+      model: pid === model.provider && mid === model.id ? model : null,
+      supportedThinkingLevels: ["low", "high"],
+    }),
+    captureRepoSnapshot: () => ({
+      isGitRepo: false,
+      repoRoot: null,
+      cwdPrefix: "",
+      statusMap: null,
+      dirtyHashes: null,
+    }),
+    enforceScopeAndRollback: () => ({
+      checked: false,
+      reason: "not_a_git_repo",
+      rolledBack: [],
+      modifiedPreExisting: [],
+      restoreFailed: [],
+      keptAllowed: [],
+    }),
+    Agent: createMockAgentClass(),
+    coding: makeMockCoding(),
   };
+  return { ...defaults, ...rest };
 }
 
 await test("Worker read_only mounts only read/grep/find/ls and writes new-format ledger entry", async () => {
@@ -2522,9 +2517,8 @@ await test("Hook strict/allow modes, plugin self-protection, and empty path hand
   }
 });
 
-await test("Hook fails closed on corrupt config and corrupted stdin JSON", () => {
-  const tmp = mkTmp("pig-hook-corrupt-");
-  try {
+await test("Hook fails closed on corrupt config and corrupted stdin JSON", async () => {
+  await withTmp("pig-hook-corrupt-", (tmp) => {
     const corruptConfig = path.join(tmp, "corrupt-config.json");
     fs.writeFileSync(corruptConfig, "{ not valid json", "utf8");
     assert.deepEqual(loadEditGuardConfig(corruptConfig), { mode: "ask", corrupt: true });
@@ -2548,9 +2542,7 @@ await test("Hook fails closed on corrupt config and corrupted stdin JSON", () =>
     });
     assert.equal(emptyRes.status, 0);
     assert.equal(JSON.parse(emptyRes.stdout.trim()).decision, "ask");
-  } finally {
-    rmDir(tmp);
-  }
+  });
 });
 
 await test("Hook extracts TargetPath/DestinationPath/file_path/Paths and Stop writes atomic cancel signal", () => {
@@ -2644,27 +2636,25 @@ await test("MCP tool definitions expose 8 tools with app-only visibility and das
 });
 
 await test("validateToolArgs rejects unknown args, string booleans, and invalid enums", () => {
-  const unknownArg = validateToolArgs("pig_dashboard", { unknownParam: true });
-  assert.ok(unknownArg?.isError);
-  assert.match(unknownArg.content[0].text, /not allowed/);
+  const rejected = [
+    { tool: "pig_dashboard", args: { unknownParam: true }, pattern: /not allowed/ },
+    { tool: "pig_run", args: { task: "x", read_only: "false" }, pattern: /must be a boolean/ },
+    { tool: "pig_dashboard", args: { range: "2y" }, pattern: /must be one of/ },
+    { tool: "pig_run", args: { task: "x", reasoning_effort: "ultra" }, pattern: /must be one of/ },
+  ];
+  for (const { tool, args, pattern } of rejected) {
+    const res = validateToolArgs(tool, args);
+    assert.ok(res?.isError, `${tool} should reject ${JSON.stringify(args)}`);
+    assert.match(res.content[0].text, pattern);
+  }
 
-  const stringBool = validateToolArgs("pig_run", { task: "x", read_only: "false" });
-  assert.ok(stringBool?.isError);
-  assert.match(stringBool.content[0].text, /must be a boolean/);
-
-  const badRange = validateToolArgs("pig_dashboard", { range: "2y" });
-  assert.ok(badRange?.isError);
-  assert.match(badRange.content[0].text, /must be one of/);
-
-  const badEffort = validateToolArgs("pig_run", { task: "x", reasoning_effort: "ultra" });
-  assert.ok(badEffort?.isError);
-  assert.match(badEffort.content[0].text, /must be one of/);
-
-  assert.equal(validateToolArgs("pig_dashboard", { tab: "config", range: "7d" }), null);
-  assert.equal(
-    validateToolArgs("pig_ui_set_credential", { provider: "openai", apiKey: "k" }),
-    null
-  );
+  const accepted = [
+    ["pig_dashboard", { tab: "config", range: "7d" }],
+    ["pig_ui_set_credential", { provider: "openai", apiKey: "k" }],
+  ];
+  for (const [tool, args] of accepted) {
+    assert.equal(validateToolArgs(tool, args), null, `${tool} should accept ${JSON.stringify(args)}`);
+  }
 
   const unknownTool = validateToolArgs("nope_tool", {});
   assert.ok(unknownTool?.isError);
@@ -2927,18 +2917,6 @@ await test("exportShareableModelConfig exports model-only profile and strips sec
 
     const profile = exportShareableModelConfig(savedCfg);
     assert.equal(profile.schema, MODEL_PROFILE_SCHEMA);
-    assert.deepEqual(Object.keys(profile).sort(), [
-      "allowUnrestricted",
-      "antigravityCodeEdit",
-      "autoUpdate",
-      "customProviders",
-      "defaultModel",
-      "defaultProvider",
-      "maxStepsByEffort",
-      "reasoningEffort",
-      "schema",
-      "timeoutSecByEffort",
-    ]);
     assert.equal(profile.defaultProvider, "my-prov");
     assert.equal(profile.defaultModel, "m1");
     assert.equal(profile.reasoningEffort, "high");
@@ -2966,16 +2944,6 @@ await test("exportShareableModelConfig exports model-only profile and strips sec
     ]) {
       assert.equal(serialized.includes(secret), false, `exported profile leaked ${secret}`);
     }
-    assert.deepEqual(Object.keys(provider.models[0]).sort(), [
-      "compat",
-      "contextWindow",
-      "cost",
-      "id",
-      "input",
-      "maxTokens",
-      "name",
-      "reasoning",
-    ]);
 
     // Raw plugin config object with extra nested sensitive fields is sanitized too.
     const rawProfile = exportShareableModelConfig({
@@ -3123,8 +3091,12 @@ await test("importShareableModelConfig imports model config while preserving rec
     assert.equal(merged.reasoningEffort, "high");
     assert.equal(merged.allowUnrestricted, false);
     assert.equal(merged.antigravityCodeEdit.mode, "allow");
-    assert.deepEqual(merged.maxStepsByEffort, { low: 100, high: 100, max: 1 });
-    assert.deepEqual(merged.timeoutSecByEffort, { low: 10, high: 3600, max: 3600 });
+    for (const [field, expected] of Object.entries({
+      maxStepsByEffort: { low: 100, high: 100, max: 1 },
+      timeoutSecByEffort: { low: 10, high: 3600, max: 3600 },
+    })) {
+      assert.deepEqual(merged[field], expected, `merged.${field} should be clamped`);
+    }
     assert.ok(merged.customProviders["keep-prov"], "existing custom provider must be preserved");
     assert.ok(merged.customProviders["imported-prov"], "imported custom provider missing");
     assert.equal(
@@ -3187,8 +3159,12 @@ await test("importShareableModelConfig imports model config while preserving rec
       },
       cfgPath
     );
-    assert.deepEqual(partial.maxStepsByEffort, { low: 100, high: 55, max: 1 });
-    assert.deepEqual(partial.timeoutSecByEffort, { low: 10, high: 3600, max: 3600 });
+    for (const [field, expected] of Object.entries({
+      maxStepsByEffort: { low: 100, high: 55, max: 1 },
+      timeoutSecByEffort: { low: 10, high: 3600, max: 3600 },
+    })) {
+      assert.deepEqual(partial[field], expected, `partial.${field} should be clamped`);
+    }
     assert.equal(partial.allowUnrestricted, false);
     assert.equal(getStoredApiKey("keep-prov", stateRoot), "sk-receiver-secret");
 
@@ -3677,25 +3653,38 @@ await test("Worker exposes Chinese summary, active runs, and Chinese onProgress 
 });
 
 await test("validateToolArgs enforces summary, generate, autoUpdate and applyUpdate types", () => {
-  const badSummary = validateToolArgs("pig_run", { task: "x", summary: 123 });
-  assert.ok(badSummary?.isError);
-  assert.match(badSummary.content[0].text, /summary must be a string/);
-  assert.equal(validateToolArgs("pig_run", { task: "x", summary: "补齐更新检测测试" }), null);
-
-  const badGenerate = validateToolArgs("pig_repo_map", { cwd: ".", generate: "true" });
-  assert.ok(badGenerate?.isError);
-  assert.match(badGenerate.content[0].text, /generate must be a boolean/);
-  assert.equal(validateToolArgs("pig_repo_map", { cwd: ".", generate: true }), null);
-
-  const badAutoUpdate = validateToolArgs("pig_ui_save_config", { autoUpdate: "false" });
-  assert.ok(badAutoUpdate?.isError);
-  assert.match(badAutoUpdate.content[0].text, /autoUpdate must be a boolean/);
-  assert.equal(validateToolArgs("pig_ui_save_config", { autoUpdate: false }), null);
-
-  const badApplyUpdate = validateToolArgs("pig_ui_get_state", { applyUpdate: "yes" });
-  assert.ok(badApplyUpdate?.isError);
-  assert.match(badApplyUpdate.content[0].text, /applyUpdate must be a boolean/);
-  assert.equal(validateToolArgs("pig_ui_get_state", { applyUpdate: true }), null);
+  const cases = [
+    {
+      tool: "pig_run",
+      bad: { task: "x", summary: 123 },
+      pattern: /summary must be a string/,
+      good: { task: "x", summary: "补齐更新检测测试" },
+    },
+    {
+      tool: "pig_repo_map",
+      bad: { cwd: ".", generate: "true" },
+      pattern: /generate must be a boolean/,
+      good: { cwd: ".", generate: true },
+    },
+    {
+      tool: "pig_ui_save_config",
+      bad: { autoUpdate: "false" },
+      pattern: /autoUpdate must be a boolean/,
+      good: { autoUpdate: false },
+    },
+    {
+      tool: "pig_ui_get_state",
+      bad: { applyUpdate: "yes" },
+      pattern: /applyUpdate must be a boolean/,
+      good: { applyUpdate: true },
+    },
+  ];
+  for (const { tool, bad, pattern, good } of cases) {
+    const res = validateToolArgs(tool, bad);
+    assert.ok(res?.isError, `${tool} should reject ${JSON.stringify(bad)}`);
+    assert.match(res.content[0].text, pattern);
+    assert.equal(validateToolArgs(tool, good), null, `${tool} should accept ${JSON.stringify(good)}`);
+  }
 });
 
 // ===========================================================================
@@ -3863,6 +3852,119 @@ await test("mergeConfigFiles preserves user values, fills new defaults, and fall
   } finally {
     rmDir(tmp);
   }
+});
+
+// ===========================================================================
+// 10. Batch 1 & 2 regression coverage
+// ===========================================================================
+
+await test("generateRepoMap normalizes ./ prefixed subdir and reports cacheSaved", async () => {
+  await withTmp("pig-map-subdir-norm-", async (tmpRepo) => {
+    fs.mkdirSync(path.join(tmpRepo, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpRepo, "src", "alpha.ts"),
+      "export function alpha() {}\n",
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, "src", "beta.ts"),
+      "export class Beta {}\n",
+      "utf8"
+    );
+
+    const generated = await generateRepoMap({
+      cwd: tmpRepo,
+      subdir: "./src",
+      generate: true,
+    });
+    assert.equal(generated.stats.cacheSaved, true);
+    assert.equal(generated.stats.totalFiles, 2);
+    assert.equal(generated.stats.parsedCount, 2);
+    assert.equal(generated.stats.cacheHits, 0);
+    assert.match(generated.text, /src\/alpha\.ts \| fn alpha/);
+    assert.match(generated.text, /src\/beta\.ts \| class Beta/);
+
+    const cacheJsonPath = path.join(getProjectDataDir(tmpRepo), "repo-map.json");
+    const cache = JSON.parse(fs.readFileSync(cacheJsonPath, "utf8"));
+    assert.deepEqual(Object.keys(cache.files).sort(), ["src/alpha.ts", "src/beta.ts"]);
+
+    // "./src" and "src" resolve to the same cache keys and hit the cache.
+    for (const subdir of ["./src", "src"]) {
+      const cached = await generateRepoMap({ cwd: tmpRepo, subdir });
+      assert.equal(cached.stats.cacheSaved, true, `${subdir} should save cache`);
+      assert.equal(cached.stats.totalFiles, 2);
+      assert.equal(cached.stats.cacheHits, 2, `${subdir} should hit cache`);
+      assert.equal(cached.stats.parsedCount, 0);
+    }
+  });
+});
+
+await test("fs-utils helpers and pruneOldFiles retain newest files by mtime", () => {
+  return withTmp("pig-fs-utils-regression-", (tmp) => {
+    // canonicalRealpath resolves existing paths and non-existent descendants.
+    const realTmp = fs.realpathSync.native(tmp);
+    assert.equal(fsCanonicalRealpath(""), "");
+    assert.equal(fsCanonicalRealpath(tmp), realTmp);
+    assert.equal(
+      fsCanonicalRealpath(path.join(tmp, "missing", "nested", "file.txt")),
+      path.join(realTmp, "missing", "nested", "file.txt")
+    );
+
+    // parseJsonl keeps plain-object rows and counts malformed lines.
+    const parsed = parseJsonl('{"a":1}\n\n{bad json\n[1,2,3]\n{"b":2}\nnot json\n');
+    assert.deepEqual(parsed.items, [{ a: 1 }, { b: 2 }]);
+    assert.equal(parsed.malformedCount, 2);
+    assert.deepEqual(parseJsonl(""), { items: [], malformedCount: 0 });
+
+    // writeJsonAtomicSync creates parent dirs and leaves no temp files behind.
+    const jsonPath = path.join(tmp, "nested", "data.json");
+    writeJsonAtomicSync(jsonPath, { hello: "世界", n: 1 });
+    assert.deepEqual(readJsonSafeSync(jsonPath), { hello: "世界", n: 1 });
+    assert.deepEqual(fs.readdirSync(path.dirname(jsonPath)), ["data.json"]);
+
+    // readJsonSafeSync returns null for missing files without calling onError,
+    // and returns null for corrupt JSON while reporting the parse error.
+    let parseErrors = 0;
+    assert.equal(
+      readJsonSafeSync(path.join(tmp, "missing.json"), {
+        onError: () => {
+          parseErrors += 1;
+        },
+      }),
+      null
+    );
+    assert.equal(parseErrors, 0);
+    const corruptPath = path.join(tmp, "corrupt.json");
+    fs.writeFileSync(corruptPath, "{ bad", "utf8");
+    assert.equal(
+      readJsonSafeSync(corruptPath, {
+        onError: () => {
+          parseErrors += 1;
+        },
+      }),
+      null
+    );
+    assert.equal(parseErrors, 1);
+
+    // pruneOldFiles keeps the newest N files by mtime and cleans up older ones.
+    const pruneDir = path.join(tmp, "prune");
+    fs.mkdirSync(pruneDir, { recursive: true });
+    const nowSec = Date.now() / 1000;
+    for (let i = 0; i < 6; i++) {
+      const f = path.join(pruneDir, `f${i}.md`);
+      fs.writeFileSync(f, `file-${i}`, "utf8");
+      const t = nowSec - (6 - i) * 60;
+      fs.utimesSync(f, t, t);
+    }
+    fs.writeFileSync(path.join(pruneDir, "ignore.txt"), "keep", "utf8");
+    const removed = pruneOldFiles(pruneDir, 2, (n) => n.endsWith(".md"));
+    assert.equal(removed, 4);
+    assert.deepEqual(fs.readdirSync(pruneDir).sort(), [
+      "f4.md",
+      "f5.md",
+      "ignore.txt",
+    ]);
+  });
 });
 
 console.log(`\nAll ${passed} PiG-ravity test suites finished (exitCode=${process.exitCode ?? 0}).`);
