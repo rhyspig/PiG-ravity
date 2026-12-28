@@ -37,16 +37,10 @@ export function createLogger(stateRoot, maxBytes = MAX_LOG_BYTES) {
 
   function rotateIfNeeded() {
     try {
-      if (!fs.existsSync(logPath)) return;
       const st = fs.statSync(logPath);
-      if (st.size >= maxBytes) {
-        try {
-          if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath);
-        } catch {
-          // ignore
-        }
-        fs.renameSync(logPath, backupPath);
-      }
+      if (st.size < maxBytes) return;
+      fs.rmSync(backupPath, { force: true });
+      fs.renameSync(logPath, backupPath);
     } catch {
       // best-effort rotation
     }
@@ -80,14 +74,14 @@ export function pruneOldFiles(dirPath, maxKeep, predicate = () => true) {
       .filter((e) => e.isFile() && predicate(e.name))
       .map((e) => {
         const full = path.join(dirPath, e.name);
-        let mtimeMs = 0;
         try {
-          mtimeMs = fs.statSync(full).mtimeMs;
+          const mtimeMs = fs.statSync(full).mtimeMs;
+          return { full, mtimeMs };
         } catch {
-          // ignore
+          return null;
         }
-        return { full, mtimeMs };
       })
+      .filter(Boolean)
       .sort((a, b) => b.mtimeMs - a.mtimeMs);
 
     let removed = 0;

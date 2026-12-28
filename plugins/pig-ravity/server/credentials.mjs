@@ -33,7 +33,10 @@ export function loadStoredCredentials(stateRoot) {
       if (secret) out[id] = secret;
     }
     return out;
-  } catch {
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      console.error("[pig-ravity] failed to load credentials.json:", err?.message || err);
+    }
     return {};
   }
 }

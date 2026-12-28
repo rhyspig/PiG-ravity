@@ -411,7 +411,11 @@ export function loadPluginConfig(configPath = CONFIG_PATH) {
       },
       customProviders: normalizeCustomProvidersForLoad(parsed.customProviders),
     };
-  } catch {
+  } catch (err) {
+    console.error(
+      "[pig-ravity] failed to load config.json, falling back to defaults:",
+      err?.message || err
+    );
     return defaults;
   }
 }
@@ -848,8 +852,8 @@ let builtinProviderEnvMapCache = null;
 let builtinEnvMapPromise = null;
 
 async function buildBuiltinProviderEnvMap(models) {
-  const target = models || (await getPiModels());
   if (builtinProviderEnvMapCache) return builtinProviderEnvMapCache;
+  const target = models || (await getPiModels());
 
   const map = new Map();
   const signal = new AbortController().signal;

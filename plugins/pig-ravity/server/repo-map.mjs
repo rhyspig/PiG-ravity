@@ -58,8 +58,7 @@ const MAX_FILES_WALK = 2000;
 
 function globToRegex(pattern) {
   let p = pattern.trim().replaceAll("\\", "/");
-  const dirOnly = p.endsWith("/");
-  if (dirOnly) p = p.slice(0, -1);
+  if (p.endsWith("/")) p = p.slice(0, -1);
   const anchored = p.startsWith("/");
   if (anchored) p = p.slice(1);
 
@@ -71,7 +70,7 @@ function globToRegex(pattern) {
     .replace(/__GLOBSTAR__/g, ".*");
 
   const prefix = anchored ? "^" : "(?:^|/)";
-  const suffix = dirOnly ? "(?:/|$)" : "(?:/|$)";
+  const suffix = "(?:/|$)";
   return new RegExp(`${prefix}${escaped}${suffix}`, "i");
 }
 
@@ -266,12 +265,37 @@ function normalizeSubdirPrefix(subdir) {
     .replace(/\/+$/, "");
 }
 
-export function checkRepoMapCache({ cwd, subdir = "", antigravityProjectsDir } = {}) {
+function loadRepoMapCacheState(cwd, { subdir = "", antigravityProjectsDir } = {}) {
   const rootDir = path.resolve(typeof cwd === "string" && cwd.trim() ? cwd : ".");
   const { projectRoot } = resolveProjectDataRoot(rootDir, { antigravityProjectsDir });
   const cacheDir = getProjectDataDir(projectRoot);
   const cacheJsonPath = path.join(cacheDir, "repo-map.json");
   const cacheTxtPath = path.join(cacheDir, "repo-map.txt");
+  const prefix = normalizeSubdirPrefix(subdir);
+
+  let parsed = null;
+  try {
+    if (fs.existsSync(cacheJsonPath)) {
+      parsed = JSON.parse(fs.readFileSync(cacheJsonPath, "utf8"));
+    }
+  } catch {
+    parsed = null;
+  }
+
+  const cache =
+    parsed &&
+    typeof parsed === "object" &&
+    parsed.parserVersion === PARSER_VERSION &&
+    parsed.files &&
+    typeof parsed.files === "object" &&
+    !Array.isArray(parsed.files)
+      ? parsed
+      : null;
+
+  return { rootDir, projectRoot, cacheDir, cacheJsonPath, cacheTxtPath, prefix, cache };
+}
+
+function buildRepoMapCacheInfo({ cacheDir, cacheJsonPath, cacheTxtPath, prefix, cache }) {
   const base = {
     exists: false,
     empty: true,
@@ -281,40 +305,22 @@ export function checkRepoMapCache({ cwd, subdir = "", antigravityProjectsDir } =
     fileCount: 0,
     updatedAt: null,
   };
+  if (!cache) return base;
 
-  let parsed;
-  try {
-    if (!fs.existsSync(cacheJsonPath)) return base;
-    parsed = JSON.parse(fs.readFileSync(cacheJsonPath, "utf8"));
-  } catch {
-    return base;
-  }
-  if (
-    !parsed ||
-    typeof parsed !== "object" ||
-    parsed.parserVersion !== PARSER_VERSION ||
-    !parsed.files ||
-    typeof parsed.files !== "object" ||
-    Array.isArray(parsed.files)
-  ) {
-    return base;
-  }
-
-  const allKeys = Object.keys(parsed.files);
+  const allKeys = Object.keys(cache.files);
   if (allKeys.length === 0) {
     return {
       ...base,
       exists: true,
       empty: true,
-      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : null,
+      updatedAt: typeof cache.updatedAt === "string" ? cache.updatedAt : null,
     };
   }
 
-  const prefix = normalizeSubdirPrefix(subdir);
   const scopedKeys = prefix
     ? allKeys.filter((k) => k === prefix || k.startsWith(`${prefix}/`))
     : allKeys;
-  const updatedAt = typeof parsed.updatedAt === "string" ? parsed.updatedAt : null;
+  const updatedAt = typeof cache.updatedAt === "string" ? cache.updatedAt : null;
 
   return {
     exists: true,
@@ -325,6 +331,12 @@ export function checkRepoMapCache({ cwd, subdir = "", antigravityProjectsDir } =
     fileCount: scopedKeys.length,
     updatedAt,
   };
+}
+
+export function checkRepoMapCache({ cwd, subdir = "", antigravityProjectsDir } = {}) {
+  return buildRepoMapCacheInfo(
+    loadRepoMapCacheState(cwd, { subdir, antigravityProjectsDir })
+  );
 }
 
 export async function generateRepoMap({
@@ -356,8 +368,10 @@ export async function generateRepoMap({
     throw new Error(`subdir does not exist: ${scanRoot}`);
   }
 
-  const subdirPrefix = hasSubdir ? relScan.replaceAll("\\", "/") + "/" : "";
-  const cacheInfo = checkRepoMapCache({ cwd: rootDir, subdir, antigravityProjectsDir });
+  const normalizedRelScan = normalizeSubdirPrefix(relScan);
+  const subdirPrefix = hasSubdir && normalizedRelScan ? `${normalizedRelScan}/` : "";
+  const cacheState = loadRepoMapCacheState(rootDir, { subdir, antigravityProjectsDir });
+  const cacheInfo = buildRepoMapCacheInfo(cacheState);
   if (!generate && !refresh && cacheInfo.empty) {
     const elapsedMs = Date.now() - startedAt;
     const emptyLabel = `${rootDir.replaceAll("\\", "/")}${subdir ? ` / ${subdir}` : ""}`;
@@ -383,21 +397,12 @@ export async function generateRepoMap({
     };
   }
 
-  const { projectRoot } = resolveProjectDataRoot(rootDir, { antigravityProjectsDir });
-  const cacheDir = ensureProjectDataDir(projectRoot);
-  const cacheJsonPath = path.join(cacheDir, "repo-map.json");
-  const cacheTxtPath = path.join(cacheDir, "repo-map.txt");
+  const { cacheDir, cacheJsonPath, cacheTxtPath } = cacheState;
+  ensureProjectDataDir(cacheState.projectRoot);
 
   let prevCache = {};
-  if (!refresh) {
-    try {
-      const parsed = JSON.parse(await fs.promises.readFile(cacheJsonPath, "utf8"));
-      if (parsed && parsed.parserVersion === PARSER_VERSION && typeof parsed.files === "object") {
-        prevCache = parsed.files;
-      }
-    } catch {
-      prevCache = {};
-    }
+  if (!refresh && cacheState.cache) {
+    prevCache = cacheState.cache.files;
   }
 
   let files = [];
@@ -473,6 +478,7 @@ export async function generateRepoMap({
 
   const mapText = header + clipped.join("\n") + "\n";
 
+  let cacheSaved = false;
   try {
     await fs.promises.mkdir(cacheDir, { recursive: true });
     await writeFileAtomic(
@@ -482,6 +488,7 @@ export async function generateRepoMap({
     if (!hasSubdir) {
       await writeFileAtomic(cacheTxtPath, mapText);
     }
+    cacheSaved = true;
   } catch {
     // best-effort cache save
   }
@@ -497,6 +504,7 @@ export async function generateRepoMap({
       cacheHits,
       elapsedMs,
       cachePath: cacheTxtPath.replaceAll("\\", "/"),
+      cacheSaved,
     },
   };
 }
