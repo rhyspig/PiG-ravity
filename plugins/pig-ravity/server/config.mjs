@@ -12,6 +12,7 @@ import { openAIResponsesApi } from "@earendil-works/pi-ai/api/openai-responses.l
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
 import { googleGenerativeAIApi } from "@earendil-works/pi-ai/api/google-generative-ai.lazy";
 import { getStoredApiKey, maskSecret } from "./credentials.mjs";
+import { isPlainObject, writeFileAtomicSync } from "./fs-utils.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -124,10 +125,6 @@ const FALLBACK_BUILTIN_PROVIDER_IDS = new Set([
   "zai-coding-cn",
 ]);
 
-function isPlainObject(value) {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
-}
-
 function toFiniteNumber(val) {
   if (typeof val === "number") return Number.isFinite(val) ? val : null;
   if (typeof val === "string" && val.trim() !== "") {
@@ -138,9 +135,7 @@ function toFiniteNumber(val) {
 }
 
 function clampInt(val, min, max, fallback) {
-  let n = toFiniteNumber(val);
-  if (n === null) n = toFiniteNumber(fallback);
-  if (n === null) n = min;
+  const n = toFiniteNumber(val) ?? toFiniteNumber(fallback) ?? 0;
   return Math.min(max, Math.max(min, Math.trunc(n)));
 }
 
@@ -169,7 +164,7 @@ export function effortToTier(effort) {
 
 export function getDefaultMaxStepsForEffort(effort, pluginCfg = loadPluginConfig()) {
   const tier = effortToTier(effort);
-  const fallback = DEFAULT_MAX_STEPS_BY_EFFORT[tier] ?? 12;
+  const fallback = DEFAULT_MAX_STEPS_BY_EFFORT[tier];
   const fromCfg = isPlainObject(pluginCfg?.maxStepsByEffort)
     ? pluginCfg.maxStepsByEffort[tier]
     : undefined;
@@ -178,7 +173,7 @@ export function getDefaultMaxStepsForEffort(effort, pluginCfg = loadPluginConfig
 
 export function getDefaultTimeoutForEffort(effort, pluginCfg = loadPluginConfig()) {
   const tier = effortToTier(effort);
-  const fallback = DEFAULT_TIMEOUT_BY_EFFORT[tier] ?? 300;
+  const fallback = DEFAULT_TIMEOUT_BY_EFFORT[tier];
   const fromCfg = isPlainObject(pluginCfg?.timeoutSecByEffort)
     ? pluginCfg.timeoutSecByEffort[tier]
     : undefined;
@@ -193,24 +188,27 @@ function normalizeAntigravityMode(value, fallback = "ask") {
   return fallback;
 }
 
-function normalizeStepsMap(userMap, fallbackMap = DEFAULT_MAX_STEPS_BY_EFFORT) {
+function normalizeTierMap(userMap, fallbackMap, defaultMap, clampFn) {
   const out = {};
   for (const tier of EFFORT_TIERS) {
-    const fallback = fallbackMap?.[tier] ?? DEFAULT_MAX_STEPS_BY_EFFORT[tier];
+    const fallback = fallbackMap?.[tier] ?? defaultMap[tier];
     const raw = isPlainObject(userMap) ? userMap[tier] : undefined;
-    out[tier] = clampSteps(raw, fallback);
+    out[tier] = clampFn(raw, fallback);
   }
   return out;
 }
 
+function normalizeStepsMap(userMap, fallbackMap = DEFAULT_MAX_STEPS_BY_EFFORT) {
+  return normalizeTierMap(userMap, fallbackMap, DEFAULT_MAX_STEPS_BY_EFFORT, clampSteps);
+}
+
 function normalizeTimeoutMap(userMap, fallbackMap = DEFAULT_TIMEOUT_BY_EFFORT) {
-  const out = {};
-  for (const tier of EFFORT_TIERS) {
-    const fallback = fallbackMap?.[tier] ?? DEFAULT_TIMEOUT_BY_EFFORT[tier];
-    const raw = isPlainObject(userMap) ? userMap[tier] : undefined;
-    out[tier] = clampTimeoutSec(raw, fallback);
-  }
-  return out;
+  return normalizeTierMap(
+    userMap,
+    fallbackMap,
+    DEFAULT_TIMEOUT_BY_EFFORT,
+    clampTimeoutSec
+  );
 }
 
 function createDefaultConfig() {
@@ -233,6 +231,7 @@ function isBuiltinProviderId(id) {
 
 function validateCustomProviderEntryDetailed(id, entry) {
   const errors = [];
+  const numOrZero = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
   const providerId = typeof id === "string" ? id.trim() : "";
   if (!providerId) {
     errors.push("provider id is required");
@@ -307,14 +306,10 @@ function validateCustomProviderEntryDetailed(id, entry) {
           : ["text"];
       const rawCost = isPlainObject(rawModel.cost) ? rawModel.cost : {};
       const cost = {
-        input: Number.isFinite(Number(rawCost.input)) ? Number(rawCost.input) : 0,
-        output: Number.isFinite(Number(rawCost.output)) ? Number(rawCost.output) : 0,
-        cacheRead: Number.isFinite(Number(rawCost.cacheRead))
-          ? Number(rawCost.cacheRead)
-          : 0,
-        cacheWrite: Number.isFinite(Number(rawCost.cacheWrite))
-          ? Number(rawCost.cacheWrite)
-          : 0,
+        input: numOrZero(rawCost.input),
+        output: numOrZero(rawCost.output),
+        cacheRead: numOrZero(rawCost.cacheRead),
+        cacheWrite: numOrZero(rawCost.cacheWrite),
       };
       const contextWindowRaw = toFiniteNumber(rawModel.contextWindow);
       const contextWindow =
@@ -363,11 +358,6 @@ function validateCustomProviderEntryDetailed(id, entry) {
     return { valid: false, id: providerId, errors, provider: null };
   }
   return { valid: true, id: providerId, errors: [], provider };
-}
-
-export function validateCustomProviderEntry(id, entry) {
-  const result = validateCustomProviderEntryDetailed(id, entry);
-  return result.valid ? result.provider : null;
 }
 
 function normalizeCustomProvidersForLoad(raw) {
@@ -420,6 +410,14 @@ export function loadPluginConfig(configPath = CONFIG_PATH) {
   }
 }
 
+function pickNullableString(source, key) {
+  if (!Object.prototype.hasOwnProperty.call(source, key)) return undefined;
+  const raw = source[key];
+  if (typeof raw === "string") return raw.trim();
+  if (raw === null) return "";
+  return undefined;
+}
+
 export function savePluginConfig(patch = {}, configPath = CONFIG_PATH) {
   if (!isPlainObject(patch)) {
     throw new Error("config patch must be an object");
@@ -436,60 +434,38 @@ export function savePluginConfig(patch = {}, configPath = CONFIG_PATH) {
   }
 
   const current = loadPluginConfig(configPath);
-  const merged = {
-    ...raw,
-    defaultProvider: current.defaultProvider,
-    defaultModel: current.defaultModel,
-    reasoningEffort: current.reasoningEffort,
-    allowUnrestricted: current.allowUnrestricted,
-    autoUpdate: current.autoUpdate,
-    maxStepsByEffort: { ...current.maxStepsByEffort },
-    timeoutSecByEffort: { ...current.timeoutSecByEffort },
-    antigravityCodeEdit: { ...current.antigravityCodeEdit },
-    customProviders: { ...current.customProviders },
-  };
+  const merged = { ...raw, ...current };
+  const has = (k) => Object.prototype.hasOwnProperty.call(patch, k);
 
-  if (Object.prototype.hasOwnProperty.call(patch, "defaultProvider")) {
-    if (typeof patch.defaultProvider === "string") {
-      merged.defaultProvider = patch.defaultProvider.trim();
-    } else if (patch.defaultProvider === null) {
-      merged.defaultProvider = "";
-    }
+  for (const key of ["defaultProvider", "defaultModel"]) {
+    const val = pickNullableString(patch, key);
+    if (val !== undefined) merged[key] = val;
   }
-  if (Object.prototype.hasOwnProperty.call(patch, "defaultModel")) {
-    if (typeof patch.defaultModel === "string") {
-      merged.defaultModel = patch.defaultModel.trim();
-    } else if (patch.defaultModel === null) {
-      merged.defaultModel = "";
-    }
-  }
-  if (Object.prototype.hasOwnProperty.call(patch, "reasoningEffort")) {
+  if (has("reasoningEffort")) {
     merged.reasoningEffort = normalizeReasoningEffort(
       patch.reasoningEffort,
       merged.reasoningEffort
     );
   }
-  if (Object.prototype.hasOwnProperty.call(patch, "allowUnrestricted")) {
+  if (has("allowUnrestricted")) {
     merged.allowUnrestricted = patch.allowUnrestricted === true;
   }
-  if (Object.prototype.hasOwnProperty.call(patch, "autoUpdate")) {
-    if (typeof patch.autoUpdate === "boolean") {
-      merged.autoUpdate = patch.autoUpdate;
-    }
+  if (has("autoUpdate") && typeof patch.autoUpdate === "boolean") {
+    merged.autoUpdate = patch.autoUpdate;
   }
-  if (Object.prototype.hasOwnProperty.call(patch, "maxStepsByEffort")) {
+  if (has("maxStepsByEffort")) {
     merged.maxStepsByEffort = normalizeStepsMap(
       patch.maxStepsByEffort,
       merged.maxStepsByEffort
     );
   }
-  if (Object.prototype.hasOwnProperty.call(patch, "timeoutSecByEffort")) {
+  if (has("timeoutSecByEffort")) {
     merged.timeoutSecByEffort = normalizeTimeoutMap(
       patch.timeoutSecByEffort,
       merged.timeoutSecByEffort
     );
   }
-  if (Object.prototype.hasOwnProperty.call(patch, "antigravityCodeEdit")) {
+  if (has("antigravityCodeEdit")) {
     if (!isPlainObject(patch.antigravityCodeEdit)) {
       throw new Error("antigravityCodeEdit must be an object");
     }
@@ -504,7 +480,7 @@ export function savePluginConfig(patch = {}, configPath = CONFIG_PATH) {
       merged.antigravityCodeEdit.mode = mode;
     }
   }
-  if (Object.prototype.hasOwnProperty.call(patch, "customProviders")) {
+  if (has("customProviders")) {
     if (!isPlainObject(patch.customProviders)) {
       throw new Error("customProviders must be an object");
     }
@@ -524,21 +500,7 @@ export function savePluginConfig(patch = {}, configPath = CONFIG_PATH) {
     }
   }
 
-  fs.mkdirSync(path.dirname(configPath), { recursive: true });
-  const tmpPath = `${configPath}.${process.pid}.${Date.now()}.${Math.random()
-    .toString(16)
-    .slice(2)}.tmp`;
-  try {
-    fs.writeFileSync(tmpPath, `${JSON.stringify(merged, null, 2)}\n`, "utf8");
-    fs.renameSync(tmpPath, configPath);
-  } catch (error) {
-    try {
-      fs.unlinkSync(tmpPath);
-    } catch {
-      // ignore cleanup failure
-    }
-    throw error;
-  }
+  writeFileAtomicSync(configPath, `${JSON.stringify(merged, null, 2)}\n`);
 
   return loadPluginConfig(configPath);
 }
@@ -698,63 +660,42 @@ export function importShareableModelConfig(
   }
 
   const patch = {};
-  if (Object.prototype.hasOwnProperty.call(rawProfile, "defaultProvider")) {
-    if (typeof rawProfile.defaultProvider === "string") {
-      patch.defaultProvider = rawProfile.defaultProvider.trim();
-    } else if (rawProfile.defaultProvider === null) {
-      patch.defaultProvider = "";
+  const has = (k) => Object.prototype.hasOwnProperty.call(rawProfile, k);
+  for (const key of ["defaultProvider", "defaultModel"]) {
+    const val = pickNullableString(rawProfile, key);
+    if (val !== undefined) patch[key] = val;
+  }
+  if (has("reasoningEffort") && typeof rawProfile.reasoningEffort === "string") {
+    patch.reasoningEffort = rawProfile.reasoningEffort;
+  }
+  if (has("maxStepsByEffort") && isPlainObject(rawProfile.maxStepsByEffort)) {
+    const current = loadPluginConfig(configPath);
+    patch.maxStepsByEffort = normalizeStepsMap(
+      rawProfile.maxStepsByEffort,
+      current.maxStepsByEffort
+    );
+  }
+  if (has("timeoutSecByEffort") && isPlainObject(rawProfile.timeoutSecByEffort)) {
+    const current = loadPluginConfig(configPath);
+    patch.timeoutSecByEffort = normalizeTimeoutMap(
+      rawProfile.timeoutSecByEffort,
+      current.timeoutSecByEffort
+    );
+  }
+  if (has("antigravityCodeEdit") && isPlainObject(rawProfile.antigravityCodeEdit)) {
+    const modeRaw = rawProfile.antigravityCodeEdit.mode;
+    const mode = typeof modeRaw === "string" ? modeRaw.trim().toLowerCase() : "";
+    if (ANTIGRAVITY_CODE_EDIT_MODES.includes(mode)) {
+      patch.antigravityCodeEdit = { mode };
     }
   }
-  if (Object.prototype.hasOwnProperty.call(rawProfile, "defaultModel")) {
-    if (typeof rawProfile.defaultModel === "string") {
-      patch.defaultModel = rawProfile.defaultModel.trim();
-    } else if (rawProfile.defaultModel === null) {
-      patch.defaultModel = "";
-    }
+  if (has("allowUnrestricted") && typeof rawProfile.allowUnrestricted === "boolean") {
+    patch.allowUnrestricted = rawProfile.allowUnrestricted;
   }
-  if (Object.prototype.hasOwnProperty.call(rawProfile, "reasoningEffort")) {
-    if (typeof rawProfile.reasoningEffort === "string") {
-      patch.reasoningEffort = rawProfile.reasoningEffort;
-    }
+  if (has("autoUpdate") && typeof rawProfile.autoUpdate === "boolean") {
+    patch.autoUpdate = rawProfile.autoUpdate;
   }
-  if (Object.prototype.hasOwnProperty.call(rawProfile, "maxStepsByEffort")) {
-    if (isPlainObject(rawProfile.maxStepsByEffort)) {
-      const current = loadPluginConfig(configPath);
-      patch.maxStepsByEffort = normalizeStepsMap(
-        rawProfile.maxStepsByEffort,
-        current.maxStepsByEffort
-      );
-    }
-  }
-  if (Object.prototype.hasOwnProperty.call(rawProfile, "timeoutSecByEffort")) {
-    if (isPlainObject(rawProfile.timeoutSecByEffort)) {
-      const current = loadPluginConfig(configPath);
-      patch.timeoutSecByEffort = normalizeTimeoutMap(
-        rawProfile.timeoutSecByEffort,
-        current.timeoutSecByEffort
-      );
-    }
-  }
-  if (Object.prototype.hasOwnProperty.call(rawProfile, "antigravityCodeEdit")) {
-    if (isPlainObject(rawProfile.antigravityCodeEdit)) {
-      const modeRaw = rawProfile.antigravityCodeEdit.mode;
-      const mode = typeof modeRaw === "string" ? modeRaw.trim().toLowerCase() : "";
-      if (ANTIGRAVITY_CODE_EDIT_MODES.includes(mode)) {
-        patch.antigravityCodeEdit = { mode };
-      }
-    }
-  }
-  if (Object.prototype.hasOwnProperty.call(rawProfile, "allowUnrestricted")) {
-    if (typeof rawProfile.allowUnrestricted === "boolean") {
-      patch.allowUnrestricted = rawProfile.allowUnrestricted;
-    }
-  }
-  if (Object.prototype.hasOwnProperty.call(rawProfile, "autoUpdate")) {
-    if (typeof rawProfile.autoUpdate === "boolean") {
-      patch.autoUpdate = rawProfile.autoUpdate;
-    }
-  }
-  if (Object.prototype.hasOwnProperty.call(rawProfile, "customProviders")) {
+  if (has("customProviders")) {
     if (!isPlainObject(rawProfile.customProviders)) {
       throw new Error("model profile customProviders must be an object");
     }
@@ -783,10 +724,6 @@ const winPopulatedEnvVars = new Set();
 
 function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-export function clearWindowsEnvCache() {
-  windowsEnvCache.clear();
 }
 
 export function readWindowsUserEnv(name, { forceRefresh = false } = {}) {
@@ -887,9 +824,8 @@ async function buildBuiltinProviderEnvMap(models) {
 
     const envVars = [];
     const add = (n) => {
-      if (typeof n === "string" && n.trim() && !envVars.includes(n.trim())) {
-        envVars.push(n.trim());
-      }
+      const name = typeof n === "string" ? n.trim() : "";
+      if (name && !envVars.includes(name)) envVars.push(name);
     };
     for (const n of seen) add(n);
     for (const n of LEGACY_ENV_ALIASES[provider.id] || []) add(n);
@@ -917,9 +853,8 @@ export function getEnvCandidatesForProvider(
   const custom = pluginCfg?.customProviders?.[providerId];
   const out = [];
   const add = (name) => {
-    if (typeof name === "string" && name.trim() && !out.includes(name.trim())) {
-      out.push(name.trim());
-    }
+    const n = typeof name === "string" ? name.trim() : "";
+    if (n && !out.includes(n)) out.push(n);
   };
 
   add(custom?.apiKeyEnv);
@@ -943,14 +878,14 @@ export function resolveProviderApiKey(
   { forceRefresh = false, stateRoot = STATE_ROOT, builtinEnvMap = null } = {}
 ) {
   const id = typeof providerId === "string" ? providerId.trim() : "";
+  if (!id) {
+    return { key: null, source: "none", maskedHint: "", envCandidates: [] };
+  }
   const envCandidates = getEnvCandidatesForProvider(
     id,
     pluginCfg,
     builtinEnvMap || builtinProviderEnvMapCache
   );
-  if (!id) {
-    return { key: null, source: "none", maskedHint: "", envCandidates };
-  }
 
   const stored = getStoredApiKey(id, stateRoot);
   if (typeof stored === "string" && stored.trim().length > 0) {
@@ -1035,6 +970,23 @@ export function rankRecommendedModels(models, maxCount = 6, preferredModelId = n
   return picked;
 }
 
+function safeThinkingLevels(model) {
+  try {
+    const levels = getSupportedThinkingLevels(model);
+    return Array.isArray(levels) ? levels : [];
+  } catch {
+    return [];
+  }
+}
+
+export function resolveFirstModelId(models, providerId) {
+  const pid = typeof providerId === "string" ? providerId.trim() : "";
+  if (!pid) return "";
+  const providerEntry = models?.getProvider?.(pid);
+  const id = providerEntry?.getDefaultModelId?.() || providerEntry?.getModels?.()?.[0]?.id;
+  return typeof id === "string" ? id : "";
+}
+
 let cachedModelsInstance = null;
 let builtinProviderIds = new Set();
 let registeredCustomProviderIds = new Set();
@@ -1044,33 +996,29 @@ export function syncCustomProvidersToModels(models, pluginCfg) {
   const customProviders = isPlainObject(pluginCfg?.customProviders)
     ? pluginCfg.customProviders
     : {};
+  const dropProvider = (id) => {
+    try {
+      models.deleteProvider?.(id);
+    } catch {
+      // ignore
+    }
+    registeredCustomProviderIds.delete(id);
+  };
 
   for (const id of Array.from(registeredCustomProviderIds)) {
     if (!Object.prototype.hasOwnProperty.call(customProviders, id)) {
-      try {
-        models.deleteProvider?.(id);
-      } catch {
-        // ignore
-      }
-      registeredCustomProviderIds.delete(id);
+      dropProvider(id);
     }
   }
 
   for (const [rawId, rawEntry] of Object.entries(customProviders)) {
     const detail = validateCustomProviderEntryDetailed(rawId, rawEntry);
     if (!detail.valid) {
-      if (registeredCustomProviderIds.has(detail.id)) {
-        try {
-          models.deleteProvider?.(detail.id);
-        } catch {
-          // ignore
-        }
-        registeredCustomProviderIds.delete(detail.id);
-      }
+      if (registeredCustomProviderIds.has(detail.id)) dropProvider(detail.id);
       continue;
     }
     const id = detail.id;
-    if (builtinProviderIds.has(id) || FALLBACK_BUILTIN_PROVIDER_IDS.has(id)) {
+    if (isBuiltinProviderId(id)) {
       continue;
     }
 
@@ -1145,14 +1093,7 @@ export async function resolvePiModel(
     return { models, model: null, supportedThinkingLevels: [] };
   }
 
-  let supportedThinkingLevels = [];
-  try {
-    const levels = getSupportedThinkingLevels(found);
-    if (Array.isArray(levels)) supportedThinkingLevels = levels;
-  } catch {
-    supportedThinkingLevels = [];
-  }
-  return { models, model: found, supportedThinkingLevels };
+  return { models, model: found, supportedThinkingLevels: safeThinkingLevels(found) };
 }
 
 export async function getFullProviderCatalog(
@@ -1165,6 +1106,8 @@ export async function getFullProviderCatalog(
     typeof pluginCfg?.defaultProvider === "string"
       ? pluginCfg.defaultProvider.trim()
       : "";
+  const configuredDefaultModel =
+    typeof pluginCfg?.defaultModel === "string" ? pluginCfg.defaultModel.trim() : "";
 
   const providers =
     typeof models?.getProviders === "function" ? models.getProviders() : [];
@@ -1190,19 +1133,12 @@ export async function getFullProviderCatalog(
     }
 
     const catalogModels = rawModels.map((m) => {
-      let thinkingLevels = [];
-      try {
-        const levels = getSupportedThinkingLevels(m);
-        if (Array.isArray(levels)) thinkingLevels = levels;
-      } catch {
-        thinkingLevels = [];
-      }
       return {
         id: m.id,
         name: m.name || m.id,
         api: m.api,
         reasoning: Boolean(m.reasoning),
-        thinkingLevels,
+        thinkingLevels: safeThinkingLevels(m),
         contextWindow: Number.isFinite(Number(m.contextWindow))
           ? Number(m.contextWindow)
           : 0,
@@ -1227,17 +1163,13 @@ export async function getFullProviderCatalog(
     }
     if (
       providerId === preferredId &&
-      typeof pluginCfg?.defaultModel === "string" &&
-      pluginCfg.defaultModel.trim() &&
-      modelIds.has(pluginCfg.defaultModel.trim())
+      configuredDefaultModel &&
+      modelIds.has(configuredDefaultModel)
     ) {
-      defaultModel = pluginCfg.defaultModel.trim();
+      defaultModel = configuredDefaultModel;
     }
 
-    const enabledDefaultModel =
-      providerId === preferredId && typeof pluginCfg?.defaultModel === "string"
-        ? pluginCfg.defaultModel.trim()
-        : "";
+    const enabledDefaultModel = providerId === preferredId ? configuredDefaultModel : "";
     catalogModels.sort((a, b) => {
       const aDefault =
         Boolean(enabledDefaultModel) && String(a.id) === enabledDefaultModel;

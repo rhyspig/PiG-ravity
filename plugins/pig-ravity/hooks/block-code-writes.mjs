@@ -40,16 +40,15 @@ function readStdin() {
   }
 }
 
+const SINGLE_PATH_KEYS = ["Path", "path", "file_path", "filePath", "TargetFile", "TargetPath", "DestinationPath"];
+
 function normalizePath(p) {
   if (typeof p !== "string" || !p.trim()) return "";
-  const real = canonicalRealpath(p);
-  if (!real) return "";
-  const norm = real.replaceAll("\\", "/");
+  const norm = canonicalRealpath(p).replaceAll("\\", "/");
   return IS_CASE_INSENSITIVE_FS ? norm.toLowerCase() : norm;
 }
 
 export function isPluginSelfPath(targetPath, pluginRoot = PLUGIN_ROOT) {
-  if (!targetPath) return false;
   const normTarget = normalizePath(targetPath);
   if (!normTarget) return false;
   const selfRoots = [
@@ -78,8 +77,7 @@ export function extractTargetPaths(payload) {
     seen.add(trimmed);
     paths.push(trimmed);
   };
-  const singleKeys = ["Path", "TargetFile", "path", "file_path", "filePath", "TargetPath", "DestinationPath"];
-  for (const key of singleKeys) push(args[key]);
+  for (const key of SINGLE_PATH_KEYS) push(args[key]);
   const arrayKeys = ["Paths", "files"];
   for (const key of arrayKeys) {
     const val = args[key];
@@ -88,7 +86,13 @@ export function extractTargetPaths(payload) {
       if (typeof item === "string") {
         push(item);
       } else if (item && typeof item === "object") {
-        push(item.Path ?? item.path ?? item.file_path ?? item.filePath ?? item.TargetFile);
+        for (const itemKey of SINGLE_PATH_KEYS) {
+          const candidate = item[itemKey];
+          if (candidate != null) {
+            push(candidate);
+            break;
+          }
+        }
       }
     }
   }
@@ -96,7 +100,6 @@ export function extractTargetPaths(payload) {
 }
 
 export function isAllowedWriteTarget(targetPath, payload) {
-  if (typeof targetPath !== "string" || !targetPath.trim()) return false;
   const normTarget = normalizePath(targetPath);
   if (!normTarget) return false;
 
@@ -230,15 +233,12 @@ export function evaluateWriteDecision(payload, guardCfg = loadEditGuardConfig())
 }
 
 function handlePostToolUse(payload) {
-  if (payload?.error) return {};
-  const paths = extractTargetPaths(payload);
-  const hasWritableTarget = paths.some(
-    (p) => !isPluginSelfPath(p) && !isAllowedWriteTarget(p, payload)
-  );
-  if (!hasWritableTarget) {
-    return {};
+  if (!payload?.error) {
+    const paths = extractTargetPaths(payload);
+    if (paths.some((p) => !isPluginSelfPath(p) && !isAllowedWriteTarget(p, payload))) {
+      recordTurnApproval(payload);
+    }
   }
-  recordTurnApproval(payload);
   return {};
 }
 
@@ -249,12 +249,16 @@ function handleStop(payload) {
   return {};
 }
 
+function fallbackAsk() {
+  process.stdout.write(
+    JSON.stringify({ decision: "ask", reason: "PiG-ravity Hook 输入解析异常，已回退为人工确认。" })
+  );
+}
+
 function main() {
   const raw = readStdin().trim();
   if (!raw) {
-    process.stdout.write(
-      JSON.stringify({ decision: "ask", reason: "PiG-ravity Hook 输入解析异常，已回退为人工确认。" })
-    );
+    fallbackAsk();
     return;
   }
 
@@ -262,9 +266,7 @@ function main() {
   try {
     payload = JSON.parse(raw);
   } catch {
-    process.stdout.write(
-      JSON.stringify({ decision: "ask", reason: "PiG-ravity Hook 输入解析异常，已回退为人工确认。" })
-    );
+    fallbackAsk();
     return;
   }
 

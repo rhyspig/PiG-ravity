@@ -70,6 +70,7 @@ function parseGitPorcelainZ(cwd) {
 }
 
 export function captureRepoSnapshot(targetCwd) {
+  const notGit = { isGitRepo: false, repoRoot: null, cwdPrefix: "", statusMap: null, dirtyHashes: null };
   let repoRoot = null;
   try {
     repoRoot = execFileSync("git", ["rev-parse", "--show-toplevel"], {
@@ -79,11 +80,9 @@ export function captureRepoSnapshot(targetCwd) {
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
   } catch {
-    return { isGitRepo: false, repoRoot: null, cwdPrefix: "", statusMap: null, dirtyHashes: null };
+    return { ...notGit };
   }
-  if (!repoRoot) {
-    return { isGitRepo: false, repoRoot: null, cwdPrefix: "", statusMap: null, dirtyHashes: null };
-  }
+  if (!repoRoot) return { ...notGit };
 
   const resolvedRoot = canonicalRealpath(repoRoot);
   const resolvedCwd = canonicalRealpath(targetCwd);
@@ -143,18 +142,31 @@ function expandAllowedPatterns(allowedFiles, cwdPrefix) {
   return expanded;
 }
 
-export function isPathAllowedByWhitelist(relPath, allowedList) {
-  const norm = compareKey(normalizeRelPath(relPath));
-  for (const rawPattern of allowedList) {
+function compileWhitelist(allowedList) {
+  const out = [];
+  for (const rawPattern of allowedList || []) {
     const pat = compareKey(normalizeRelPath(rawPattern));
-    if (!pat) continue;
+    if (pat) out.push(pat);
+  }
+  return out;
+}
+
+function matchesCompiledWhitelist(normKey, compiled) {
+  for (const pat of compiled) {
     if (pat.endsWith("/")) {
-      if (norm.startsWith(pat)) return true;
-    } else if (norm === pat || norm.startsWith(pat + "/")) {
+      if (normKey.startsWith(pat)) return true;
+    } else if (normKey === pat || normKey.startsWith(pat + "/")) {
       return true;
     }
   }
   return false;
+}
+
+export function isPathAllowedByWhitelist(relPath, allowedList) {
+  return matchesCompiledWhitelist(
+    compareKey(normalizeRelPath(relPath)),
+    compileWhitelist(allowedList)
+  );
 }
 
 /**
@@ -299,27 +311,24 @@ function restoreTrackedPath(repoRoot, relPath) {
   }
 }
 
+function emptyScopeResult(reason) {
+  return {
+    checked: false,
+    reason,
+    rolledBack: [],
+    modifiedPreExisting: [],
+    restoreFailed: [],
+    keptAllowed: [],
+  };
+}
+
 export function enforceScopeAndRollback(snapshot, allowedFiles, readOnly) {
   if (!snapshot || !snapshot.isGitRepo || (!snapshot.statusMap && !snapshot.gitStatusError)) {
-    return {
-      checked: false,
-      reason: "not_a_git_repo",
-      rolledBack: [],
-      modifiedPreExisting: [],
-      restoreFailed: [],
-      keptAllowed: [],
-    };
+    return emptyScopeResult("not_a_git_repo");
   }
 
   if (snapshot.gitStatusError || !snapshot.statusMap) {
-    return {
-      checked: false,
-      reason: "git_status_failed",
-      rolledBack: [],
-      modifiedPreExisting: [],
-      restoreFailed: [],
-      keptAllowed: [],
-    };
+    return emptyScopeResult("git_status_failed");
   }
 
   const enforceList = readOnly
@@ -329,29 +338,19 @@ export function enforceScopeAndRollback(snapshot, allowedFiles, readOnly) {
       : null;
 
   if (enforceList === null) {
-    return {
-      checked: false,
-      reason: "unrestricted",
-      rolledBack: [],
-      modifiedPreExisting: [],
-      restoreFailed: [],
-      keptAllowed: [],
-    };
+    return emptyScopeResult("unrestricted");
   }
 
   let after = null;
   try {
     after = parseGitPorcelainZ(snapshot.repoRoot);
   } catch {
-    return {
-      checked: false,
-      reason: "git_status_failed",
-      rolledBack: [],
-      modifiedPreExisting: [],
-      restoreFailed: [],
-      keptAllowed: [],
-    };
+    return emptyScopeResult("git_status_failed");
   }
+
+  const compiledWhitelist = compileWhitelist(enforceList);
+  const isWhitelisted = (relPath) =>
+    matchesCompiledWhitelist(compareKey(normalizeRelPath(relPath)), compiledWhitelist);
 
   const rolledBack = [];
   const modifiedPreExisting = [];
@@ -361,9 +360,9 @@ export function enforceScopeAndRollback(snapshot, allowedFiles, readOnly) {
 
   // 1. Catch rename escapes
   for (const [newPath, oldPath] of after.renamedFrom.entries()) {
-    if (snapshot.renamedFrom?.get(newPath) === oldPath) continue;
-    const oldAllowed = !readOnly && isPathAllowedByWhitelist(oldPath, enforceList);
-    const newAllowed = !readOnly && isPathAllowedByWhitelist(newPath, enforceList);
+    if (snapshot.renamedFrom.get(newPath) === oldPath) continue;
+    const oldAllowed = isWhitelisted(oldPath);
+    const newAllowed = isWhitelisted(newPath);
     if (!oldAllowed || !newAllowed) {
       try {
         execFileSync("git", ["reset", "HEAD", "--", newPath, oldPath], {
@@ -400,11 +399,12 @@ export function enforceScopeAndRollback(snapshot, allowedFiles, readOnly) {
 
     const beforeXY = snapshot.statusMap.get(relPath);
     const absPath = path.join(snapshot.repoRoot, relPath);
-    const afterHash = hashFileSafe(absPath);
-    const beforeHash = snapshot.dirtyHashes.get(relPath);
-    const changed = beforeXY !== afterXY || (beforeXY !== undefined && beforeHash !== afterHash);
+    let changed = beforeXY !== afterXY;
+    if (!changed && beforeXY !== undefined) {
+      changed = snapshot.dirtyHashes.get(relPath) !== hashFileSafe(absPath);
+    }
 
-    if (!readOnly && isPathAllowedByWhitelist(relPath, enforceList)) {
+    if (isWhitelisted(relPath)) {
       if (changed) keptAllowed.push(relPath);
       continue;
     }
@@ -436,7 +436,7 @@ export function enforceScopeAndRollback(snapshot, allowedFiles, readOnly) {
   for (const relPath of snapshot.statusMap.keys()) {
     if (handledPaths.has(relPath)) continue;
     if (after.statusMap.has(relPath)) continue;
-    if (!readOnly && isPathAllowedByWhitelist(relPath, enforceList)) continue;
+    if (isWhitelisted(relPath)) continue;
     modifiedPreExisting.push(
       `${relPath} (pre-existing file deleted or reverted by worker)`
     );
@@ -478,6 +478,13 @@ export function acquireLockWithStaleRecovery(lockPath) {
       if (!err || err.code !== "EEXIST") throw err;
       let isStale = false;
       let existingPid = null;
+      const staleByMtime = () => {
+        try {
+          return Date.now() - fs.statSync(lockPath).mtimeMs > 5000;
+        } catch {
+          return true;
+        }
+      };
       try {
         const raw = fs.readFileSync(lockPath, "utf8").trim();
         if (raw) {
@@ -487,16 +494,10 @@ export function acquireLockWithStaleRecovery(lockPath) {
             isStale = true;
           }
         } else {
-          const st = fs.statSync(lockPath);
-          if (Date.now() - st.mtimeMs > 5000) isStale = true;
+          isStale = staleByMtime();
         }
       } catch {
-        try {
-          const st = fs.statSync(lockPath);
-          if (Date.now() - st.mtimeMs > 5000) isStale = true;
-        } catch {
-          isStale = true;
-        }
+        isStale = staleByMtime();
       }
 
       if (isStale && attempt === 0) {
