@@ -3,8 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isPidAlive } from "./scope-guard.mjs";
-
-const IS_CASE_INSENSITIVE_FS = process.platform === "win32" || process.platform === "darwin";
+import {
+  IS_CASE_INSENSITIVE_FS,
+  isPlainObject,
+  readJsonSafeSync,
+  writeJsonAtomicSync,
+} from "./fs-utils.mjs";
 
 export const PROJECT_DATA_DIRNAME = ".pig-ravity";
 
@@ -76,18 +80,12 @@ export function extractResourceFolderPaths(projectObj) {
   return [...new Set(collected)];
 }
 
-function toForwardSlashes(p) {
-  let s = String(p).replaceAll("\\", "/");
-  s = s.replace(/\/+/g, "/");
+function normalizeKey(p, foldCase = true) {
+  let s = String(p).replaceAll("\\", "/").replace(/\/+/g, "/");
   if (s.length > 1 && !/^[A-Za-z]:\/$/.test(s)) {
     s = s.replace(/\/+$/, "");
   }
-  return s;
-}
-
-function normalizeKey(p) {
-  const fwd = toForwardSlashes(p);
-  return IS_CASE_INSENSITIVE_FS ? fwd.toLowerCase() : fwd;
+  return foldCase && IS_CASE_INSENSITIVE_FS ? s.toLowerCase() : s;
 }
 
 function realKeyFor(localPath) {
@@ -102,13 +100,6 @@ export function loadAntigravityProjects(projectsDir = getDefaultAntigravityProje
   const dir = typeof projectsDir === "string" ? projectsDir.trim() : "";
   const inactive = { active: false, projectsDir: dir, signature: "", projects: [] };
   if (!dir) return inactive;
-  let stat;
-  try {
-    stat = fs.statSync(dir);
-  } catch {
-    return inactive;
-  }
-  if (!stat.isDirectory()) return inactive;
 
   let entries;
   try {
@@ -132,7 +123,6 @@ export function loadAntigravityProjects(projectsDir = getDefaultAntigravityProje
     } catch {
       continue;
     }
-    if (!fileStat.isFile()) continue;
     signatureParts.push(`${name}:${fileStat.mtimeMs}:${fileStat.size}`);
 
     let obj;
@@ -141,8 +131,7 @@ export function loadAntigravityProjects(projectsDir = getDefaultAntigravityProje
     } catch {
       continue;
     }
-    if (!obj || typeof obj !== "object" || Array.isArray(obj)) continue;
-    if (obj.sidecar) continue;
+    if (!isPlainObject(obj) || obj.sidecar) continue;
 
     const id =
       typeof obj.id === "string" && obj.id.trim()
@@ -157,7 +146,7 @@ export function loadAntigravityProjects(projectsDir = getDefaultAntigravityProje
     for (const rawUri of resourcePaths) {
       const localPath = uriToLocalPath(rawUri);
       if (!localPath) continue;
-      const raw = toForwardSlashes(path.resolve(localPath));
+      const raw = normalizeKey(path.resolve(localPath), false);
       const key = normalizeKey(raw);
       if (!key || seenKeys.has(key)) continue;
       seenKeys.add(key);
@@ -191,23 +180,20 @@ export function resolveAntigravityProject(cwd, projects, { projectId = "" } = {}
       // cwd may not exist; key-only matching still applies
     }
 
-    let best = null;
+    const candidates = [];
     for (const proj of list) {
-      const roots = Array.isArray(proj?.roots) ? proj.roots : [];
-      for (const root of roots) {
-        const rootKeys = [root?.key, root?.realKey].filter(
-          (k) => typeof k === "string" && k.length > 0
-        );
-        for (const rootKey of rootKeys) {
-          const prefix = rootKey.endsWith("/") ? rootKey : `${rootKey}/`;
-          for (const cwdKey of cwdKeys) {
-            const matches = cwdKey === rootKey || cwdKey.startsWith(prefix);
-            if (!matches) continue;
-            if (!best || rootKey.length > best.matchedLen) {
-              best = { proj, root, matchedLen: rootKey.length };
-            }
-          }
-        }
+      for (const root of proj?.roots ?? []) {
+        if (root?.key) candidates.push({ proj, root, key: root.key });
+        if (root?.realKey) candidates.push({ proj, root, key: root.realKey });
+      }
+    }
+
+    let best = null;
+    for (const { proj, root, key } of candidates) {
+      const prefix = key.endsWith("/") ? key : `${key}/`;
+      const matches = cwdKeys.some((c) => c === key || c.startsWith(prefix));
+      if (matches && (!best || key.length > best.matchedLen)) {
+        best = { proj, root, matchedLen: key.length };
       }
     }
     if (best) {
@@ -218,7 +204,7 @@ export function resolveAntigravityProject(cwd, projects, { projectId = "" } = {}
   const pid = typeof projectId === "string" ? projectId.trim() : "";
   if (pid) {
     const proj = list.find((p) => p?.id === pid);
-    if (proj && Array.isArray(proj.roots) && proj.roots.length > 0) {
+    if (proj?.roots?.length > 0) {
       return { id: proj.id, name: proj.name, root: proj.roots[0].raw };
     }
   }
@@ -255,7 +241,7 @@ function resolveGitCommonDir(projectRoot) {
   let commonDir = gitDir;
   try {
     const commonFile = path.join(gitDir, "commondir");
-    if (fs.existsSync(commonFile) && fs.statSync(commonFile).isFile()) {
+    if (fs.statSync(commonFile).isFile()) {
       const raw = fs.readFileSync(commonFile, "utf8").trim();
       if (raw) {
         commonDir = path.isAbsolute(raw) ? raw : path.resolve(gitDir, raw);
@@ -287,7 +273,7 @@ export function ensureGitInfoExclude(projectRoot, pattern = `${PROJECT_DATA_DIRN
 
   const rawPattern = typeof pattern === "string" && pattern.trim() ? pattern.trim() : PROJECT_DATA_DIRNAME;
   const patternLine = rawPattern.replaceAll("\\", "/").replace(/^\/+/, "");
-  const baseName = patternLine.replace(/\/+$/, "") || PROJECT_DATA_DIRNAME;
+  const baseName = patternLine.replace(/\/+$/, "");
   const alreadyPresent = existing.split(/\r?\n/).some((line) => {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) return false;
@@ -296,13 +282,9 @@ export function ensureGitInfoExclude(projectRoot, pattern = `${PROJECT_DATA_DIRN
   });
   if (alreadyPresent) return false;
 
-  const suffix = `\n# PiG-ravity local project data\n${patternLine}\n`;
-  const combined =
-    existing.length === 0
-      ? suffix.slice(1)
-      : existing.endsWith("\n")
-        ? `${existing}${suffix}`
-        : `${existing}\n${suffix}`;
+  let combined = existing;
+  if (combined && !combined.endsWith("\n")) combined += "\n";
+  combined += `# PiG-ravity local project data\n${patternLine}\n`;
   try {
     fs.mkdirSync(path.join(commonDir, "info"), { recursive: true });
     fs.writeFileSync(excludePath, combined, "utf8");
@@ -345,25 +327,17 @@ export function resolveProjectDataRoot(
   };
 }
 
-function readJsonSafe(filePath) {
-  try {
-    return JSON.parse(fs.readFileSync(filePath, "utf8"));
-  } catch {
-    return null;
-  }
-}
-
 function hasLiveLock(dirPath) {
   const lockPath = path.join(dirPath, "lock");
   if (!fs.existsSync(lockPath)) return false;
-  const lock = readJsonSafe(lockPath);
-  if (!lock || typeof lock !== "object") return false;
+  const lock = readJsonSafeSync(lockPath);
+  if (!isPlainObject(lock)) return false;
   return isPidAlive(Number(lock.pid));
 }
 
 function extractRepoDirCwd(dirPath) {
-  const meta = readJsonSafe(path.join(dirPath, "meta.json"));
-  if (meta && typeof meta === "object") {
+  const meta = readJsonSafeSync(path.join(dirPath, "meta.json"));
+  if (isPlainObject(meta)) {
     if (typeof meta.cwd === "string" && meta.cwd.trim()) return meta.cwd.trim();
     if (typeof meta.lockRoot === "string" && meta.lockRoot.trim()) {
       return meta.lockRoot.trim();
@@ -414,20 +388,6 @@ function extractRepoDirCwd(dirPath) {
   return "";
 }
 
-function atomicWriteJsonFile(filePath, data) {
-  try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random()
-      .toString(36)
-      .slice(2, 8)}.tmp`;
-    fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
-    fs.renameSync(tmpPath, filePath);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export function syncKnownProjectsAndCleanupDeleted(stateRoot, projectsInfo) {
   const result = {
     removedProjectDataDirs: [],
@@ -435,16 +395,15 @@ export function syncKnownProjectsAndCleanupDeleted(stateRoot, projectsInfo) {
     removedLegacySessions: [],
   };
   if (!projectsInfo || projectsInfo.active !== true) return result;
-  const projects = Array.isArray(projectsInfo.projects) ? projectsInfo.projects : [];
+  const projects = projectsInfo.projects ?? [];
   const knownPath = path.join(stateRoot, "known-projects.json");
-  const prevRaw = readJsonSafe(knownPath);
-  const prevKnown =
-    prevRaw && typeof prevRaw === "object" && !Array.isArray(prevRaw) ? prevRaw : {};
+  const prevRaw = readJsonSafeSync(knownPath);
+  const prevKnown = isPlainObject(prevRaw) ? prevRaw : {};
 
   const currentRootKeys = new Set();
   const nextKnown = {};
   for (const proj of projects) {
-    const roots = Array.isArray(proj?.roots) ? proj.roots : [];
+    const roots = proj?.roots ?? [];
     if (roots.length === 0) continue;
     const id = String(proj.id || "");
     const primaryRoot = roots[0]?.raw || "";
@@ -464,7 +423,6 @@ export function syncKnownProjectsAndCleanupDeleted(stateRoot, projectsInfo) {
     seenOldRootKeys.add(rootKey);
     if (currentRootKeys.has(rootKey)) continue;
     const target = path.join(oldRoot, PROJECT_DATA_DIRNAME);
-    if (path.basename(target) !== PROJECT_DATA_DIRNAME) continue;
     const resolvedTarget = path.resolve(target);
     const resolvedRoot = path.resolve(oldRoot);
     if (!resolvedTarget.startsWith(resolvedRoot + path.sep)) continue;
@@ -479,14 +437,12 @@ export function syncKnownProjectsAndCleanupDeleted(stateRoot, projectsInfo) {
   }
 
   if (JSON.stringify(prevKnown) !== JSON.stringify(nextKnown)) {
-    atomicWriteJsonFile(knownPath, nextKnown);
+    writeJsonAtomicSync(knownPath, nextKnown);
   }
 
   const cleanupLegacyDir = (dirPath, bucket) => {
     let entries;
     try {
-      if (!fs.existsSync(dirPath)) return;
-      if (!fs.statSync(dirPath).isDirectory()) return;
       entries = fs.readdirSync(dirPath, { withFileTypes: true });
     } catch {
       return;
@@ -561,8 +517,8 @@ export function pruneOrphanedProjectArtifacts(stateRoot, projectsInfo) {
       for (const entry of fs.readdirSync(sessionsDir, { withFileTypes: true })) {
         if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".json")) continue;
         const filePath = path.join(sessionsDir, entry.name);
-        const data = readJsonSafe(filePath);
-        if (!data || typeof data !== "object") continue;
+        const data = readJsonSafeSync(filePath);
+        if (!isPlainObject(data)) continue;
         const cwd = typeof data.cwd === "string" ? data.cwd.trim() : "";
         const projectId = typeof data.projectId === "string" ? data.projectId.trim() : "";
         if (!cwd && !projectId) continue;

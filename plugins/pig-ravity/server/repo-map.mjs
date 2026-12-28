@@ -7,6 +7,7 @@ import {
   getProjectDataDir,
   resolveProjectDataRoot,
 } from "./projects.mjs";
+import { isPlainObject, makeTmpPath, readJsonSafeSync } from "./fs-utils.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -46,10 +47,15 @@ const SKIPPED_EXTS = new Set([
   ".lock",
 ]);
 
-const CODE_EXTS = new Set([
+const JS_EXTS = new Set([
   ".ts", ".tsx", ".mts", ".cts",
   ".js", ".jsx", ".mjs", ".cjs",
-  ".py", ".go", ".rs", ".java", ".kt", ".cs", ".vue", ".svelte",
+  ".vue", ".svelte",
+]);
+
+const CODE_EXTS = new Set([
+  ...JS_EXTS,
+  ".py", ".go", ".rs", ".java", ".kt", ".cs",
   ".c", ".h", ".cpp", ".hpp", ".rb", ".php",
 ]);
 
@@ -85,11 +91,7 @@ async function loadGitIgnoreRules(rootDir) {
       const negated = line.startsWith("!");
       const body = negated ? line.slice(1).trim() : line;
       if (!body) continue;
-      try {
-        rules.push({ negated, regex: globToRegex(body) });
-      } catch {
-        // ignore invalid regex
-      }
+      rules.push({ negated, regex: globToRegex(body) });
     }
     return rules;
   } catch {
@@ -98,7 +100,7 @@ async function loadGitIgnoreRules(rootDir) {
 }
 
 function isIgnoredByGitIgnore(relPath, rules) {
-  if (!rules || rules.length === 0) return false;
+  if (rules.length === 0) return false;
   let ignored = false;
   for (const r of rules) {
     if (r.regex.test(relPath)) {
@@ -127,42 +129,42 @@ export function extractSymbolsFromSource(relPath, content) {
     symbols.push(label);
   };
 
-  if ([".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte"].includes(ext)) {
-    const exportRe =
-      /^[ \t]*export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(function|class|interface|type|enum|const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)/gm;
-    let m;
-    while ((m = exportRe.exec(text)) !== null) {
-      const kind = m[1] === "function" ? "fn" : m[1];
-      push(`${kind} ${m[2]}`);
-    }
+  const scan = (re, fn) => {
+    for (const m of text.matchAll(re)) fn(m);
+  };
+  const kindOf = (raw) => (raw === "function" ? "fn" : raw);
+
+  if (JS_EXTS.has(ext)) {
+    scan(
+      /^[ \t]*export\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(function|class|interface|type|enum|const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)/gm,
+      (m) => push(`${kindOf(m[1])} ${m[2]}`)
+    );
     if (symbols.length === 0) {
-      const topRe = /^(?:async\s+)?(function|class|interface|type)\s+([A-Za-z_$][A-Za-z0-9_$]*)/gm;
-      while ((m = topRe.exec(text)) !== null) {
-        const kind = m[1] === "function" ? "fn" : m[1];
-        push(`${kind} ${m[2]}`);
-      }
+      scan(
+        /^(?:async\s+)?(function|class|interface|type)\s+([A-Za-z_$][A-Za-z0-9_$]*)/gm,
+        (m) => push(`${kindOf(m[1])} ${m[2]}`)
+      );
     }
   } else if (ext === ".py") {
-    const pyRe = /^(?:async\s+)?(class|def)\s+([A-Za-z_][A-Za-z0-9_]*)/gm;
-    let m;
-    while ((m = pyRe.exec(text)) !== null) {
-      if (m[2].startsWith("_") && !m[2].startsWith("__init__")) continue;
+    scan(/^(?:async\s+)?(class|def)\s+([A-Za-z_][A-Za-z0-9_]*)/gm, (m) => {
+      if (m[2].startsWith("_") && !m[2].startsWith("__init__")) return;
       push(`${m[1]} ${m[2]}`);
-    }
+    });
   } else if (ext === ".go") {
-    const goTypeRe = /^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(struct|interface)\b/gm;
-    let m;
-    while ((m = goTypeRe.exec(text)) !== null) push(`${m[2]} ${m[1]}`);
-    const goFnRe = /^func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm;
-    while ((m = goFnRe.exec(text)) !== null) push(`fn ${m[1]}`);
+    scan(/^type\s+([A-Za-z_][A-Za-z0-9_]*)\s+(struct|interface)\b/gm, (m) =>
+      push(`${m[2]} ${m[1]}`)
+    );
+    scan(/^func\s+(?:\([^)]*\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm, (m) => push(`fn ${m[1]}`));
   } else if (ext === ".rs") {
-    const rsRe = /^[ \t]*pub(?:\([^)]*\))?\s+(?:async\s+)?(fn|struct|enum|trait|mod|type)\s+([A-Za-z_][A-Za-z0-9_]*)/gm;
-    let m;
-    while ((m = rsRe.exec(text)) !== null) push(`${m[1]} ${m[2]}`);
+    scan(
+      /^[ \t]*pub(?:\([^)]*\))?\s+(?:async\s+)?(fn|struct|enum|trait|mod|type)\s+([A-Za-z_][A-Za-z0-9_]*)/gm,
+      (m) => push(`${m[1]} ${m[2]}`)
+    );
   } else if ([".java", ".kt", ".cs"].includes(ext)) {
-    const jvmRe = /^[ \t]*(?:public|internal|export)\s+(?:static\s+|final\s+|abstract\s+|sealed\s+|data\s+)*(class|interface|enum|record|struct)\s+([A-Za-z_][A-Za-z0-9_]*)/gm;
-    let m;
-    while ((m = jvmRe.exec(text)) !== null) push(`${m[1]} ${m[2]}`);
+    scan(
+      /^[ \t]*(?:public|internal|export)\s+(?:static\s+|final\s+|abstract\s+|sealed\s+|data\s+)*(class|interface|enum|record|struct)\s+([A-Za-z_][A-Za-z0-9_]*)/gm,
+      (m) => push(`${m[1]} ${m[2]}`)
+    );
   }
 
   return symbols;
@@ -205,10 +207,6 @@ async function walkFilesAsync(rootDir, scanRoot, gitIgnoreRules) {
   let truncatedWalk = false;
 
   async function walk(dir) {
-    if (files.length >= MAX_FILES_WALK) {
-      truncatedWalk = true;
-      return;
-    }
     let entries = [];
     try {
       entries = await fs.promises.readdir(dir, { withFileTypes: true });
@@ -242,16 +240,12 @@ async function walkFilesAsync(rootDir, scanRoot, gitIgnoreRules) {
 }
 
 async function writeFileAtomic(filePath, content) {
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+  const tmpPath = makeTmpPath(filePath);
   try {
     await fs.promises.writeFile(tmpPath, content, "utf8");
     await fs.promises.rename(tmpPath, filePath);
   } catch (err) {
-    try {
-      await fs.promises.rm(tmpPath, { force: true });
-    } catch {
-      // ignore tmp cleanup failure
-    }
+    await fs.promises.rm(tmpPath, { force: true });
     throw err;
   }
 }
@@ -273,22 +267,11 @@ function loadRepoMapCacheState(cwd, { subdir = "", antigravityProjectsDir } = {}
   const cacheTxtPath = path.join(cacheDir, "repo-map.txt");
   const prefix = normalizeSubdirPrefix(subdir);
 
-  let parsed = null;
-  try {
-    if (fs.existsSync(cacheJsonPath)) {
-      parsed = JSON.parse(fs.readFileSync(cacheJsonPath, "utf8"));
-    }
-  } catch {
-    parsed = null;
-  }
-
+  const parsed = readJsonSafeSync(cacheJsonPath);
   const cache =
-    parsed &&
-    typeof parsed === "object" &&
+    isPlainObject(parsed) &&
     parsed.parserVersion === PARSER_VERSION &&
-    parsed.files &&
-    typeof parsed.files === "object" &&
-    !Array.isArray(parsed.files)
+    isPlainObject(parsed.files)
       ? parsed
       : null;
 

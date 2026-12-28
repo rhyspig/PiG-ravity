@@ -1,5 +1,5 @@
-import fs from "node:fs";
 import path from "node:path";
+import { isPlainObject, readJsonSafeSync, writeJsonAtomicSync } from "./fs-utils.mjs";
 
 export function getCredentialsPath(stateRoot) {
   return path.join(stateRoot, "credentials.json");
@@ -15,80 +15,48 @@ export function maskSecret(secret) {
   return `${value.slice(0, 4)}...${value.slice(-4)}`;
 }
 
+function normalizeProviderId(providerId) {
+  return typeof providerId === "string" ? providerId.trim() : "";
+}
+
 export function loadStoredCredentials(stateRoot) {
-  const filePath = getCredentialsPath(stateRoot);
-  try {
-    if (!fs.existsSync(filePath)) return {};
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-    const source =
-      parsed.providers && typeof parsed.providers === "object" && !Array.isArray(parsed.providers)
-        ? parsed.providers
-        : parsed;
-    const out = {};
-    for (const [providerId, value] of Object.entries(source)) {
-      const id = typeof providerId === "string" ? providerId.trim() : "";
-      if (!id || typeof value !== "string") continue;
-      const secret = value.trim();
-      if (secret) out[id] = secret;
-    }
-    return out;
-  } catch (err) {
-    if (err?.code !== "ENOENT") {
-      console.error("[pig-ravity] failed to load credentials.json:", err?.message || err);
-    }
-    return {};
+  const parsed = readJsonSafeSync(getCredentialsPath(stateRoot), {
+    onError: (err) =>
+      console.error("[pig-ravity] failed to load credentials.json:", err?.message || err),
+  });
+  if (!isPlainObject(parsed)) return {};
+  const source = isPlainObject(parsed.providers) ? parsed.providers : parsed;
+  const out = {};
+  for (const [providerId, value] of Object.entries(source)) {
+    const id = providerId.trim();
+    if (!id || typeof value !== "string") continue;
+    const secret = value.trim();
+    if (secret) out[id] = secret;
   }
+  return out;
 }
 
 export function getStoredApiKey(providerId, stateRoot) {
-  const id = typeof providerId === "string" ? providerId.trim() : "";
+  const id = normalizeProviderId(providerId);
   if (!id) return null;
-  const stored = loadStoredCredentials(stateRoot);
-  const value = stored[id];
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
-}
-
-function writeCredentialsAtomic(stateRoot, credentials) {
-  const filePath = getCredentialsPath(stateRoot);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random()
-    .toString(16)
-    .slice(2)}.tmp`;
-  try {
-    fs.writeFileSync(tmpPath, `${JSON.stringify(credentials, null, 2)}\n`, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
-    fs.renameSync(tmpPath, filePath);
-    if (process.platform !== "win32") {
-      fs.chmodSync(filePath, 0o600);
-    }
-  } catch (error) {
-    try {
-      fs.unlinkSync(tmpPath);
-    } catch {
-      // ignore cleanup failure
-    }
-    throw error;
-  }
+  return loadStoredCredentials(stateRoot)[id] ?? null;
 }
 
 export function deleteStoredApiKey(providerId, stateRoot) {
-  const id = typeof providerId === "string" ? providerId.trim() : "";
+  const id = normalizeProviderId(providerId);
   if (!id) {
     throw new Error("providerId is required");
   }
   const stored = loadStoredCredentials(stateRoot);
   if (Object.prototype.hasOwnProperty.call(stored, id)) {
     delete stored[id];
-    writeCredentialsAtomic(stateRoot, stored);
+    writeJsonAtomicSync(getCredentialsPath(stateRoot), stored, { mode: 0o600 });
   }
   return { configured: false, source: "none", maskedHint: "" };
 }
 
 export function setStoredApiKey(providerId, apiKey, stateRoot) {
-  const id = typeof providerId === "string" ? providerId.trim() : "";
+  const id = normalizeProviderId(providerId);
   if (!id) {
     throw new Error("providerId is required");
   }
@@ -98,7 +66,7 @@ export function setStoredApiKey(providerId, apiKey, stateRoot) {
   }
   const stored = loadStoredCredentials(stateRoot);
   stored[id] = secret;
-  writeCredentialsAtomic(stateRoot, stored);
+  writeJsonAtomicSync(getCredentialsPath(stateRoot), stored, { mode: 0o600 });
   return {
     configured: true,
     source: "stored",
