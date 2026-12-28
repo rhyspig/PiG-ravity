@@ -4,6 +4,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
+import { makeTmpPath, readJsonSafeSync, writeJsonAtomicSync } from "./fs-utils.mjs";
 import { acquireLockWithStaleRecovery } from "./scope-guard.mjs";
 
 export const UPDATE_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
@@ -111,48 +112,69 @@ export function detectSystemProxy({ forceRefresh = false } = {}) {
   return value;
 }
 
-function curlFetchText(url, proxy, timeoutMs) {
-  const ms = sanitizeTimeout(timeoutMs, 6000);
+/**
+ * Shared curl invocation. Returns captured stdout for text fetches, or the
+ * downloaded byte count when `destPath` is given; null on any failure.
+ */
+function runCurl(url, proxy, timeoutMs, destPath = null) {
+  const ms = sanitizeTimeout(timeoutMs, destPath ? 30000 : 6000);
   const seconds = Math.max(1, Math.ceil(ms / 1000));
+  const args = ["-fsSL", "--max-time", String(seconds), "--proxy", proxy];
+  if (destPath) args.push("-o", destPath);
+  args.push(url);
   try {
-    const res = spawnSync(
-      "curl",
-      ["-fsSL", "--max-time", String(seconds), "--proxy", proxy, url],
-      {
-        encoding: "utf8",
-        timeout: ms + 5000,
-        windowsHide: true,
-        maxBuffer: 16 * 1024 * 1024,
-      }
-    );
+    const res = spawnSync("curl", args, {
+      encoding: "utf8",
+      timeout: ms + 5000,
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+    });
     if (res.error || res.status !== 0) return null;
-    return typeof res.stdout === "string" ? res.stdout : "";
-  } catch {
-    return null;
-  }
-}
-
-function curlFetchFile(url, proxy, timeoutMs, destPath) {
-  const ms = sanitizeTimeout(timeoutMs, 30000);
-  const seconds = Math.max(1, Math.ceil(ms / 1000));
-  try {
-    const res = spawnSync(
-      "curl",
-      ["-fsSL", "--max-time", String(seconds), "--proxy", proxy, "-o", destPath, url],
-      {
-        encoding: "utf8",
-        timeout: ms + 5000,
-        windowsHide: true,
-        maxBuffer: 4 * 1024 * 1024,
-      }
-    );
-    if (res.error || res.status !== 0) return null;
+    if (!destPath) return typeof res.stdout === "string" ? res.stdout : "";
     const st = fs.statSync(destPath);
     if (!st.isFile() || st.size <= 0) return null;
     return st.size;
   } catch {
     return null;
   }
+}
+
+/** Shared fetch + abort-timeout skeleton (timeout covers the body read too). */
+async function fetchWithAbort(fetchFn, url, ms, headers, consume) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  timer.unref();
+  try {
+    const res = await fetchFn(url, {
+      method: "GET",
+      headers,
+      signal: controller.signal,
+    });
+    if (!res || !res.ok) {
+      throw new Error(`HTTP ${res?.status ?? "error"}`);
+    }
+    return await consume(res);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function responseToBuffer(res) {
+  if (typeof res.arrayBuffer === "function") return Buffer.from(await res.arrayBuffer());
+  if (typeof res.text === "function") return Buffer.from(await res.text(), "utf8");
+  if (typeof res.json === "function") {
+    return Buffer.from(JSON.stringify(await res.json()), "utf8");
+  }
+  throw new Error("unsupported fetch response");
+}
+
+async function responseToText(res) {
+  if (typeof res.text === "function") return await res.text();
+  if (typeof res.json === "function") return JSON.stringify(await res.json());
+  if (typeof res.arrayBuffer === "function") {
+    return (await responseToBuffer(res)).toString("utf8");
+  }
+  throw new Error("unsupported fetch response");
 }
 
 export async function fetchTextWithProxy(
@@ -165,37 +187,23 @@ export async function fetchTextWithProxy(
   const ms = sanitizeTimeout(timeoutMs, 6000);
 
   if (resolvedProxy && !customFetch) {
-    const curlOut = curlFetchText(url, resolvedProxy, ms);
+    const curlOut = runCurl(url, resolvedProxy, ms);
     if (curlOut !== null) return curlOut;
   }
 
   if (typeof fetchFn !== "function") {
     throw new Error("fetch is not available in this runtime");
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), ms);
-  if (typeof timer.unref === "function") timer.unref();
-  try {
-    const res = await fetchFn(url, {
-      method: "GET",
-      headers: {
-        accept: "application/json, text/plain, */*",
-        "user-agent": "pig-ravity-update-check",
-      },
-      signal: controller.signal,
-    });
-    if (!res || !res.ok) {
-      throw new Error(`HTTP ${res?.status ?? "error"}`);
-    }
-    if (typeof res.text === "function") return await res.text();
-    if (typeof res.json === "function") return JSON.stringify(await res.json());
-    if (typeof res.arrayBuffer === "function") {
-      return Buffer.from(await res.arrayBuffer()).toString("utf8");
-    }
-    throw new Error("unsupported fetch response");
-  } finally {
-    clearTimeout(timer);
-  }
+  return await fetchWithAbort(
+    fetchFn,
+    url,
+    ms,
+    {
+      accept: "application/json, text/plain, */*",
+      "user-agent": "pig-ravity-update-check",
+    },
+    responseToText
+  );
 }
 
 export async function downloadFileWithProxy(
@@ -211,33 +219,21 @@ export async function downloadFileWithProxy(
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
 
   if (resolvedProxy && !customFetch) {
-    const bytes = curlFetchFile(url, resolvedProxy, ms, destPath);
+    const bytes = runCurl(url, resolvedProxy, ms, destPath);
     if (bytes !== null) return { ok: true, path: destPath, bytes };
   }
 
   if (typeof fetchFn !== "function") {
     throw new Error("fetch is not available in this runtime");
   }
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), ms);
-  if (typeof timer.unref === "function") timer.unref();
   try {
-    const res = await fetchFn(url, {
-      method: "GET",
-      headers: { "user-agent": "pig-ravity-update-check" },
-      signal: controller.signal,
-    });
-    if (!res || !res.ok) {
-      throw new Error(`HTTP ${res?.status ?? "error"}`);
-    }
-    let buf;
-    if (typeof res.arrayBuffer === "function") {
-      buf = Buffer.from(await res.arrayBuffer());
-    } else if (typeof res.text === "function") {
-      buf = Buffer.from(await res.text(), "utf8");
-    } else {
-      throw new Error("unsupported fetch response");
-    }
+    const buf = await fetchWithAbort(
+      fetchFn,
+      url,
+      ms,
+      { "user-agent": "pig-ravity-update-check" },
+      responseToBuffer
+    );
     fs.writeFileSync(destPath, buf);
     return { ok: true, path: destPath, bytes: buf.length };
   } catch (err) {
@@ -247,8 +243,6 @@ export async function downloadFileWithProxy(
       // ignore cleanup failure
     }
     throw err;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -320,23 +314,13 @@ function getCachePath(stateRoot) {
 
 function readCacheFile(cachePath) {
   if (!cachePath) return null;
-  try {
-    if (!fs.existsSync(cachePath)) return null;
-    const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8"));
-    return parsed && typeof parsed === "object" ? parsed : null;
-  } catch {
-    return null;
-  }
+  const parsed = readJsonSafeSync(cachePath);
+  return parsed && typeof parsed === "object" ? parsed : null;
 }
 
 function writeJsonAtomic(filePath, payload) {
   try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random()
-      .toString(36)
-      .slice(2, 8)}.tmp`;
-    fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, "utf8");
-    fs.renameSync(tmpPath, filePath);
+    writeJsonAtomicSync(filePath, payload);
   } catch {
     // best-effort write
   }
@@ -345,6 +329,19 @@ function writeJsonAtomic(filePath, payload) {
 function writeCacheFileAtomic(cachePath, payload) {
   if (!cachePath) return;
   writeJsonAtomic(cachePath, payload);
+}
+
+/** True when the cached payload is unexpired and matches the local install. */
+function isCacheFresh(cached, local, sourceId, nowMs) {
+  const checkedAtMs = Number(cached?.checkedAtMs);
+  return Boolean(
+    cached &&
+      cached.source === sourceId &&
+      Number.isFinite(checkedAtMs) &&
+      nowMs - checkedAtMs < UPDATE_CACHE_TTL_MS &&
+      cached.currentVersion === local.currentVersion &&
+      (cached.currentCommit || "") === (local.currentCommit || "")
+  );
 }
 
 function extractRemoteCommit(data) {
@@ -361,11 +358,7 @@ function extractRemoteCommit(data) {
 function findGitRoot(startDir) {
   let cur = path.resolve(startDir);
   while (true) {
-    try {
-      if (fs.existsSync(path.join(cur, ".git"))) return cur;
-    } catch {
-      // ignore probe errors
-    }
+    if (fs.existsSync(path.join(cur, ".git"))) return cur;
     const parent = path.dirname(cur);
     if (parent === cur) return null;
     cur = parent;
@@ -374,9 +367,7 @@ function findGitRoot(startDir) {
 
 function copyFileAtomic(src, dest) {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
-  const tmp = `${dest}.${process.pid}.${Date.now()}.${Math.random()
-    .toString(36)
-    .slice(2, 8)}.tmp`;
+  const tmp = makeTmpPath(dest);
   fs.copyFileSync(src, tmp);
   try {
     fs.renameSync(tmp, dest);
@@ -439,11 +430,7 @@ function findExtractedPluginDir(extractDir) {
     }
   }
   for (const candidate of candidates) {
-    try {
-      if (fs.existsSync(path.join(candidate, "plugin.json"))) return candidate;
-    } catch {
-      // ignore
-    }
+    if (fs.existsSync(path.join(candidate, "plugin.json"))) return candidate;
   }
   return null;
 }
@@ -470,11 +457,27 @@ function deepMergeDefaults(defaults, user) {
   return out;
 }
 
+/** Existing user config object, falling back to {} when missing or unreadable. */
+function readUserConfig(destConfig) {
+  const parsed = readJsonSafeSync(destConfig);
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+}
+
+/** Shared merge-and-write path used by both the scripted and inline branches. */
+function mergeConfigInto({ srcConfig, destConfig, mergeFn }) {
+  const defaults = JSON.parse(fs.readFileSync(srcConfig, "utf8"));
+  const merged = mergeFn(defaults, readUserConfig(destConfig));
+  fs.mkdirSync(path.dirname(destConfig), { recursive: true });
+  fs.writeFileSync(destConfig, `${JSON.stringify(merged, null, 2)}\n`, "utf8");
+}
+
 async function mergePluginConfig({ sourcePluginDir, archiveRoot, pluginRoot, logger }) {
   const srcConfig = path.join(sourcePluginDir, "config.json");
   const destConfig = path.join(pluginRoot, "config.json");
   if (!fs.existsSync(srcConfig)) return { merged: false };
 
+  // GitHub tarballs ship scripts/merge-config.mjs at the repo root, while a
+  // standalone plugin install keeps it next to the plugin files.
   const mergeScriptCandidates = [
     path.join(archiveRoot, "scripts", "merge-config.mjs"),
     path.join(sourcePluginDir, "scripts", "merge-config.mjs"),
@@ -488,20 +491,7 @@ async function mergePluginConfig({ sourcePluginDir, archiveRoot, pluginRoot, log
         return { merged: true, via: "script" };
       }
       if (typeof mod.deepMergeDefaults === "function") {
-        const defaults = JSON.parse(fs.readFileSync(srcConfig, "utf8"));
-        let user = {};
-        if (fs.existsSync(destConfig)) {
-          try {
-            const parsed = JSON.parse(fs.readFileSync(destConfig, "utf8"));
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-              user = parsed;
-            }
-          } catch {
-            user = {};
-          }
-        }
-        const merged = mod.deepMergeDefaults(defaults, user);
-        fs.writeFileSync(destConfig, `${JSON.stringify(merged, null, 2)}\n`, "utf8");
+        mergeConfigInto({ srcConfig, destConfig, mergeFn: mod.deepMergeDefaults });
         return { merged: true, via: "script-deep" };
       }
     } catch (err) {
@@ -512,21 +502,7 @@ async function mergePluginConfig({ sourcePluginDir, archiveRoot, pluginRoot, log
   }
 
   try {
-    const defaults = JSON.parse(fs.readFileSync(srcConfig, "utf8"));
-    let user = {};
-    if (fs.existsSync(destConfig)) {
-      try {
-        const parsed = JSON.parse(fs.readFileSync(destConfig, "utf8"));
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          user = parsed;
-        }
-      } catch {
-        user = {};
-      }
-    }
-    const merged = deepMergeDefaults(defaults, user);
-    fs.mkdirSync(path.dirname(destConfig), { recursive: true });
-    fs.writeFileSync(destConfig, `${JSON.stringify(merged, null, 2)}\n`, "utf8");
+    mergeConfigInto({ srcConfig, destConfig, mergeFn: deepMergeDefaults });
     return { merged: true, via: "inline" };
   } catch (err) {
     logger?.warn?.("update.merge_config_failed", {
@@ -570,7 +546,7 @@ function triggerMcpRefreshBestEffort(logger) {
   const run = async () => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3000);
-    if (typeof timer.unref === "function") timer.unref();
+    timer.unref();
     try {
       const base = /^https?:\/\//i.test(address) ? address : `http://${address}`;
       const url = `${base.replace(/\/+$/, "")}/RefreshMcpServers`;
@@ -595,12 +571,12 @@ function triggerMcpRefreshBestEffort(logger) {
       clearTimeout(timer);
     }
   };
-  try {
-    Promise.resolve(run()).catch(() => {});
-  } catch {
-    // ignore best-effort trigger failure
-  }
+  run().catch(() => {});
   return true;
+}
+
+function sourceIdOf(source) {
+  return typeof source?.id === "string" && source.id ? source.id : "github";
 }
 
 export async function applyPluginUpdate({
@@ -622,7 +598,7 @@ export async function applyPluginUpdate({
     typeof stateRoot === "string" && stateRoot.trim()
       ? path.resolve(stateRoot)
       : path.join(resolvedPluginRoot, "state");
-  const sourceId = typeof source?.id === "string" && source.id ? source.id : "github";
+  const sourceId = sourceIdOf(source);
 
   if (!allowInRepo) {
     const gitRoot = findGitRoot(resolvedPluginRoot);
@@ -703,9 +679,9 @@ export async function applyPluginUpdate({
     const oldLockHash = sha256File(path.join(destServerDir, "package-lock.json"));
 
     for (const rel of FIXED_PLUGIN_FILES) {
-      const src = path.join(sourcePluginDir, ...rel.split("/"));
+      const src = path.join(sourcePluginDir, rel);
       if (!fs.existsSync(src)) continue;
-      copyFileAtomic(src, path.join(resolvedPluginRoot, ...rel.split("/")));
+      copyFileAtomic(src, path.join(resolvedPluginRoot, rel));
     }
     const srcServerDir = path.join(sourcePluginDir, "server");
     if (fs.existsSync(srcServerDir)) {
@@ -821,7 +797,7 @@ export async function checkForPluginUpdate({
   const local = readLocalInstallInfo(pluginRoot);
   const cachePath = getCachePath(stateRoot);
   const localCommit = local.currentCommit || "";
-  const sourceId = typeof source?.id === "string" && source.id ? source.id : "github";
+  const sourceId = sourceIdOf(source);
   const customFetch = typeof fetchImpl === "function" ? fetchImpl : undefined;
 
   const baseResult = {
@@ -842,15 +818,7 @@ export async function checkForPluginUpdate({
 
   if (!force) {
     const cached = readCacheFile(cachePath);
-    const checkedAtMs = Number(cached?.checkedAtMs);
-    if (
-      cached &&
-      cached.source === sourceId &&
-      Number.isFinite(checkedAtMs) &&
-      nowMs - checkedAtMs < UPDATE_CACHE_TTL_MS &&
-      cached.currentVersion === local.currentVersion &&
-      (cached.currentCommit || "") === localCommit
-    ) {
+    if (isCacheFresh(cached, local, sourceId, nowMs)) {
       const { checkedAtMs: _checkedAtMs, ...rest } = cached;
       return { ...baseResult, ...rest, cached: true };
     }
@@ -865,10 +833,6 @@ export async function checkForPluginUpdate({
   }
 
   const fetchOpts = customFetch ? { fetchImpl: customFetch } : {};
-  const releaseUrl =
-    typeof source?.releaseUrl === "string" && source.releaseUrl
-      ? source.releaseUrl
-      : baseResult.releaseUrl;
 
   let latestVersion = "";
   try {
@@ -884,7 +848,6 @@ export async function checkForPluginUpdate({
   } catch (err) {
     return {
       ...baseResult,
-      releaseUrl,
       error: err?.message || String(err),
       cached: false,
     };
@@ -926,7 +889,6 @@ export async function checkForPluginUpdate({
     hasUpdate,
     source: sourceId,
     checkedAt: new Date(nowMs).toISOString(),
-    releaseUrl,
     updateCommand: getUpdateCommand(),
     error: null,
   };
@@ -974,13 +936,8 @@ export function getCachedUpdateStatus({ pluginRoot, stateRoot } = {}) {
   const cached = readCacheFile(cachePath);
   if (!cached) return null;
   try {
-    const checkedAtMs = Number(cached.checkedAtMs);
     const local = readLocalInstallInfo(pluginRoot);
-    const stale =
-      !Number.isFinite(checkedAtMs) ||
-      Date.now() - checkedAtMs >= UPDATE_CACHE_TTL_MS ||
-      cached.currentVersion !== local.currentVersion ||
-      (cached.currentCommit || "") !== (local.currentCommit || "");
+    const stale = !isCacheFresh(cached, local, cached.source, Date.now());
     const { checkedAtMs: _checkedAtMs, ...rest } = cached;
     return { ...rest, cached: true, stale };
   } catch {
