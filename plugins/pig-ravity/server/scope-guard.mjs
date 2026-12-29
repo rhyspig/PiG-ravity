@@ -372,13 +372,19 @@ function emptyScopeResult(reason) {
   };
 }
 
-export function enforceScopeAndRollback(snapshot, allowedFiles, readOnly) {
+export function enforceScopeAndRollback(snapshot, allowedFiles, readOnly, opts = {}) {
+  const { allowUnrestricted = false } = opts || {};
   if (!snapshot || !snapshot.isGitRepo || (!snapshot.statusMap && !snapshot.gitStatusError)) {
     return emptyScopeResult("not_a_git_repo");
   }
 
   if (snapshot.gitStatusError || !snapshot.statusMap) {
     return emptyScopeResult("git_status_failed");
+  }
+
+  // Explicit unrestricted mode skips whitelist rollback, but read-only always enforces rollback.
+  if (!readOnly && allowUnrestricted === true) {
+    return emptyScopeResult("unrestricted");
   }
 
   const enforceList = readOnly

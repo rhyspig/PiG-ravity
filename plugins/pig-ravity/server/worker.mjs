@@ -17,7 +17,7 @@ import {
   resolvePiModel,
   resolveProviderApiKey,
 } from "./config.mjs";
-import { IS_CASE_INSENSITIVE_FS } from "./fs-utils.mjs";
+import { IS_CASE_INSENSITIVE_FS, writeJsonAtomicSync } from "./fs-utils.mjs";
 import { pruneOldFiles } from "./logger.mjs";
 import {
   acquireLockWithStaleRecovery,
@@ -86,8 +86,10 @@ function formatLocalIsoForFilename(date = new Date()) {
 }
 
 function getSessionFilePath(sessionId, projectDataDir) {
-  const safeId = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_");
-  return path.join(projectDataDir, "sessions", `${safeId}.json`);
+  const rawId = String(sessionId ?? "");
+  const safeId = rawId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64) || "session";
+  const hash = crypto.createHash("sha256").update(rawId).digest("hex").slice(0, 8);
+  return path.join(projectDataDir, "sessions", `s_${safeId}_${hash}.json`);
 }
 
 function loadSessionMessages(sessionId, projectDataDir) {
@@ -108,13 +110,16 @@ function saveSessionMessages(sessionId, messages, meta, projectDataDir) {
     // Keep only serializable non-empty messages, capped by count and total <= 512KB
     let trimmed = messages.slice(-80);
     const metaHead = { sessionId, updatedAt: new Date().toISOString(), ...meta };
-    const serialize = (msgs) => JSON.stringify({ ...metaHead, messages: msgs });
+    const serialize = (msgs) => JSON.stringify({ ...metaHead, messages: msgs }, null, 2) + "\n";
     let payload = serialize(trimmed);
     while (trimmed.length > 0 && Buffer.byteLength(payload, "utf8") > MAX_SESSION_BYTES) {
       trimmed = trimmed.slice(1);
       payload = serialize(trimmed);
     }
-    fs.writeFileSync(getSessionFilePath(sessionId, projectDataDir), payload, "utf8");
+    writeJsonAtomicSync(getSessionFilePath(sessionId, projectDataDir), {
+      ...metaHead,
+      messages: trimmed,
+    });
     pruneOldFiles(sessionsDir, MAX_SAVED_SESSIONS, (n) => n.endsWith(".json"));
   } catch {
     // best-effort
@@ -557,8 +562,9 @@ export async function runPiWorkerTask(
       maxSteps,
       currentAction: "准备中",
     };
-    activeWorkerRuns.set(sessionId, activeRun);
-    activeRunKey = sessionId;
+    const runKey = `${normComparePath(lockRoot)}::${sessionId}`;
+    activeWorkerRuns.set(runKey, activeRun);
+    activeRunKey = runKey;
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
     let totalCacheReadTokens = 0;
@@ -745,13 +751,18 @@ export async function runPiWorkerTask(
       if (sig.canceledAtMs < startedAtMs) return;
       const sigConversationId =
         typeof sig.conversationId === "string" ? sig.conversationId.trim() : "";
-      if (conversationId && sigConversationId && sigConversationId === conversationId) {
-        triggerAbort("USER_CANCELED");
+      if (sigConversationId) {
+        // Conversation-scoped cancel signal: only abort the matching conversation,
+        // never fall through to the cwd branch and kill other sessions.
+        if (conversationId && sigConversationId === conversationId) {
+          triggerAbort("USER_CANCELED");
+        }
         return;
       }
       const sigCwd =
         typeof sig.cwd === "string" && sig.cwd.trim() ? normComparePath(sig.cwd) : "";
-      if (!sigCwd || sigCwd === normTargetCwd || sigCwd === normLockRoot) {
+      if (!sigCwd) return;
+      if (sigCwd === normTargetCwd || sigCwd === normLockRoot) {
         triggerAbort("USER_CANCELED");
       }
     }, CANCEL_POLL_MS);
@@ -790,16 +801,11 @@ export async function runPiWorkerTask(
       }
     }
 
-    // Persist session for multi-turn rework
-    saveSessionMessages(
-      sessionId,
-      msgs,
-      { cwd: targetCwd, provider: resolvedProviderId, model: resolvedModelObj.id },
-      projectDataDir
-    );
-
     // Layer 2 post-run Git scope verification & auto-rollback
-    const scopeCheck = enforceRollbackFn(repoSnapshot, allowedFilesList, isReadOnly) || {};
+    const scopeCheck =
+      enforceRollbackFn(repoSnapshot, allowedFilesList, isReadOnly, {
+        allowUnrestricted: requestedUnrestricted,
+      }) || {};
     const {
       rolledBack = [],
       modifiedPreExisting = [],
@@ -807,6 +813,26 @@ export async function runPiWorkerTask(
       keptAllowed = [],
     } = scopeCheck;
     const hasOutOfScope = rolledBack.length > 0 || modifiedPreExisting.length > 0;
+
+    // Persist session for multi-turn rework AFTER rollback (annotate if dirty state was rolled back)
+    saveSessionMessages(
+      sessionId,
+      msgs,
+      {
+        cwd: targetCwd,
+        provider: resolvedProviderId,
+        model: resolvedModelObj.id,
+        ...(hasOutOfScope
+          ? {
+              scopeRollback: {
+                rolledBack: rolledBack.length,
+                modifiedPreExisting: modifiedPreExisting.length,
+              },
+            }
+          : {}),
+      },
+      projectDataDir
+    );
     const gitStatusCheckFailed =
       !isReadOnly &&
       repoSnapshot.isGitRepo &&

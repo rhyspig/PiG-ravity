@@ -14,7 +14,7 @@ export { canonicalRealpath };
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PLUGIN_ROOT = path.resolve(__dirname, "..");
-const CONFIG_PATH = path.join(PLUGIN_ROOT, "config.json");
+const CONFIG_PATH = process.env.PIG_CONFIG_PATH || path.join(PLUGIN_ROOT, "config.json");
 const STATE_ROOT = process.env.PIG_STATE_DIR || path.join(PLUGIN_ROOT, "state");
 const TURN_APPROVAL_TTL_MS = 3 * 60 * 1000;
 
@@ -61,6 +61,10 @@ export function isPluginSelfPath(targetPath, pluginRoot = PLUGIN_ROOT) {
     if (normTarget === normRoot || normTarget.startsWith(normRoot + "/")) {
       return true;
     }
+  }
+  const normConfigPath = normalizePath(CONFIG_PATH);
+  if (normConfigPath && normTarget === normConfigPath) {
+    return true;
   }
   return false;
 }

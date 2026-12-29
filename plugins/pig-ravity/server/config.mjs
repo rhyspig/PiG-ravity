@@ -610,7 +610,7 @@ function sanitizeShareableCustomProviders(rawProviders) {
 function assertValidProfileSchema(rawProfile) {
   if (!Object.prototype.hasOwnProperty.call(rawProfile, "schema")) return;
   const schema = rawProfile.schema;
-  if (typeof schema !== "string" || !/^pig-ravity\.model-profile\/v\d+$/.test(schema.trim())) {
+  if (typeof schema !== "string" || schema.trim() !== MODEL_PROFILE_SCHEMA) {
     throw new Error(`unsupported model profile schema: ${String(schema)}`);
   }
 }
@@ -726,18 +726,11 @@ function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-export function readWindowsUserEnv(name, { forceRefresh = false } = {}) {
-  if (process.platform !== "win32" || !name) return null;
-  const key = String(name);
-  const now = Date.now();
-  if (!forceRefresh) {
-    const cached = windowsEnvCache.get(key);
-    if (cached && now - cached.ts < WINDOWS_ENV_TTL_MS) {
-      return cached.value;
-    }
+function queryWindowsUserEnv(name) {
+  if (process.platform !== "win32" || !name) {
+    return { found: false, value: null, transientError: false };
   }
-
-  let value = null;
+  const key = String(name);
   try {
     const out = execFileSync("reg", ["query", "HKCU\\Environment", "/v", key], {
       encoding: "utf8",
@@ -750,14 +743,46 @@ export function readWindowsUserEnv(name, { forceRefresh = false } = {}) {
     );
     const m = out.match(re);
     if (m && m[1] && m[1].trim().length > 0) {
-      value = m[1].trim();
+      return { found: true, value: m[1].trim(), transientError: false };
     }
-  } catch {
-    // absent in HKCU\Environment
+    return { found: false, value: null, transientError: false };
+  } catch (err) {
+    // Timeout / reg binary missing or killed: transient failure, value state unknown.
+    if (err?.code === "ENOENT" || err?.code === "ETIMEDOUT" || err?.killed) {
+      return { found: false, value: null, transientError: true };
+    }
+    const status = typeof err?.status === "number" ? err.status : null;
+    const combined = `${err?.stderr ?? ""}\n${err?.stdout ?? ""}`;
+    if (status === 1 || /ERROR:/i.test(combined)) {
+      // reg query reports a missing key/value with status 1 / "ERROR:" output.
+      return { found: false, value: null, transientError: false };
+    }
+    // Unknown execution failure: treat as transient so existing env vars are not deleted.
+    return { found: false, value: null, transientError: true };
   }
+}
 
-  windowsEnvCache.set(key, { value, ts: now });
-  return value;
+function readWindowsUserEnvResult(name, { forceRefresh = false } = {}) {
+  if (process.platform !== "win32" || !name) {
+    return { found: false, value: null, transientError: false };
+  }
+  const key = String(name);
+  const now = Date.now();
+  if (!forceRefresh) {
+    const cached = windowsEnvCache.get(key);
+    if (cached && now - cached.ts < WINDOWS_ENV_TTL_MS) {
+      return cached.result;
+    }
+  }
+  const result = queryWindowsUserEnv(key);
+  if (!result.transientError) {
+    windowsEnvCache.set(key, { result, ts: now });
+  }
+  return result;
+}
+
+export function readWindowsUserEnv(name, { forceRefresh = false } = {}) {
+  return readWindowsUserEnvResult(name, { forceRefresh }).value;
 }
 
 export function refreshEnvVarFromOs(name, { forceRefresh = false } = {}) {
@@ -767,7 +792,8 @@ export function refreshEnvVarFromOs(name, { forceRefresh = false } = {}) {
     return typeof val === "string" && val.trim().length > 0 ? val.trim() : null;
   }
 
-  const fresh = readWindowsUserEnv(name, { forceRefresh });
+  const result = readWindowsUserEnvResult(name, { forceRefresh });
+  const fresh = result.value;
   if (typeof fresh === "string" && fresh.trim().length > 0) {
     const value = fresh.trim();
     process.env[name] = value;
@@ -775,7 +801,7 @@ export function refreshEnvVarFromOs(name, { forceRefresh = false } = {}) {
     return value;
   }
 
-  if (winPopulatedEnvVars.has(name)) {
+  if (!result.transientError && !result.found && winPopulatedEnvVars.has(name)) {
     delete process.env[name];
     winPopulatedEnvVars.delete(name);
   }
