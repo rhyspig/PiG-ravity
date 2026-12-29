@@ -32,6 +32,7 @@ import {
 } from "../server/fs-utils.mjs";
 import {
   PARSER_VERSION,
+  extractSymbolsFromSource,
   generateRepoMap,
 } from "../server/repo-map.mjs";
 import {
@@ -91,7 +92,10 @@ import {
   scheduleBackgroundUpdateChecks,
   validateToolArgs,
 } from "../server/server.mjs";
-import { mergeConfigFiles } from "../../../scripts/merge-config.mjs";
+import {
+  deepMergeDefaults,
+  mergeConfigFiles,
+} from "../../../scripts/merge-config.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -4119,6 +4123,557 @@ await test("stale update cache re-checks in UI tools and background scheduler ti
     rmDir(tmp);
     rmDir(stateRoot);
   }
+});
+
+// ===========================================================================
+// 11. Batch 5 regression coverage (Batch 1-4 fixes)
+// ===========================================================================
+
+await test("Batch 5: security & boundary regressions (provider redaction, git guard, proto pollution, profile schema, maskSecret)", async () => {
+  await withTmp("pig-batch5-security-", async (tmp) => {
+    // pig_list_providers must never expose custom provider headers/secrets.
+    const cfgPath = path.join(tmp, "config.json");
+    const secretHeader = "Bearer batch5-secret-header-token";
+    savePluginConfig(
+      {
+        customProviders: {
+          "leaky-prov": {
+            name: "Leaky Provider",
+            baseUrl: "https://api.example.com/v1",
+            api: "openai-completions",
+            apiKeyEnv: "LEAKY_PROVIDER_API_KEY",
+            headers: {
+              Authorization: secretHeader,
+              "X-Api-Key": "batch5-header-key-secret",
+            },
+            models: [{ id: "leak-model", name: "Leak Model" }],
+          },
+        },
+      },
+      cfgPath
+    );
+    const listed = await executeToolCall("pig_list_providers", {}, {
+      stateRoot: tmp,
+      configPath: cfgPath,
+      logger: silentLogger,
+    });
+    const listedText = listed.content?.[0]?.text || "";
+    const listedJson = JSON.stringify(listed.structuredContent || {});
+    for (const haystack of [listedText, listedJson]) {
+      for (const secret of [
+        secretHeader,
+        "batch5-secret-header-token",
+        "batch5-header-key-secret",
+        "Authorization",
+        "headers",
+      ]) {
+        assert.equal(
+          haystack.includes(secret),
+          false,
+          `pig_list_providers leaked custom provider secret/header: ${secret}`
+        );
+      }
+    }
+    assert.ok(
+      listed.structuredContent.defaults.customProviders["leaky-prov"],
+      "expected sanitized custom provider in defaults"
+    );
+
+    // read_only description must not claim shell access.
+    const runDef = getToolDefinitions().find((d) => d.name === "pig_run");
+    assert.ok(runDef, "pig_run definition missing");
+    const readOnlyDesc = runDef.inputSchema.properties.read_only.description;
+    assert.match(readOnlyDesc, /read\/grep\/find\/ls/);
+    assert.equal(/bash|powershell/i.test(readOnlyDesc), false);
+    assert.match(readOnlyDesc, /no shell/i);
+
+    // maskSecret: <=4 chars collapses to ****
+    assert.equal(maskSecret("abc"), "****");
+    assert.equal(maskSecret("abcd"), "****");
+  });
+
+  // isForbiddenBashCommand catches quote/escape obfuscation variants.
+  const obfuscatedForbidden = [
+    'git com"mit" -m x',
+    'g"it" push',
+    "git comm`it -m x",
+    'git -C "my repo" commit -m x',
+    'git reset --ha"rd"',
+    'git clean -"f"',
+  ];
+  for (const cmd of obfuscatedForbidden) {
+    assert.equal(
+      isForbiddenBashCommand(cmd).forbidden,
+      true,
+      `expected obfuscated forbidden command to be blocked: ${cmd}`
+    );
+  }
+  for (const cmd of ["git status", "git diff"]) {
+    assert.equal(
+      isForbiddenBashCommand(cmd).forbidden,
+      false,
+      `expected read-only command to remain allowed: ${cmd}`
+    );
+  }
+
+  // deepMergeDefaults ignores prototype-pollution keys at every depth.
+  const malicious = JSON.parse(
+    '{"__proto__":{"polluted":true},"constructor":{"prototype":{"pollutedCtor":true}},"prototype":{"pollutedProto":true},"nested":{"__proto__":{"nestedPolluted":true},"safe":1}}'
+  );
+  const merged = deepMergeDefaults({ nested: { keep: true }, ok: "default" }, malicious);
+  assert.equal({}.polluted, undefined);
+  assert.equal({}.pollutedCtor, undefined);
+  assert.equal({}.pollutedProto, undefined);
+  assert.equal(Object.prototype.polluted, undefined);
+  assert.equal(Object.getPrototypeOf(merged), Object.prototype);
+  for (const key of ["__proto__", "constructor", "prototype"]) {
+    assert.equal(Object.prototype.hasOwnProperty.call(merged, key), false, `unexpected own ${key}`);
+  }
+  assert.equal(Object.getPrototypeOf(merged.nested), Object.prototype);
+  assert.equal(merged.nested.nestedPolluted, undefined);
+  assert.equal(merged.nested.safe, 1);
+  assert.equal(merged.nested.keep, true);
+
+  // importShareableModelConfig rejects unknown schema versions.
+  await withTmp("pig-batch5-schema-", async (tmp) => {
+    const cfgPath = path.join(tmp, "config.json");
+    assert.throws(
+      () =>
+        importShareableModelConfig(
+          { schema: "pig-ravity.model-profile/v2", defaultModel: "m" },
+          cfgPath
+        ),
+      /unsupported model profile schema/
+    );
+  });
+});
+
+await test("Batch 5: executor & hook regressions (unrestricted rollback, cancel scoping, PIG_CONFIG_PATH)", async () => {
+  await withTmp("pig-batch5-rollback-", async (tmpRepo) => {
+    initGitRepo(tmpRepo);
+    fs.writeFileSync(path.join(tmpRepo, "allowed.txt"), "v1\n", "utf8");
+    fs.writeFileSync(path.join(tmpRepo, "outside.txt"), "orig\n", "utf8");
+    git(tmpRepo, ["add", "."]);
+    git(tmpRepo, ["commit", "-m", "init"]);
+
+    const snap = captureRepoSnapshot(tmpRepo);
+    fs.writeFileSync(path.join(tmpRepo, "outside.txt"), "hacked\n", "utf8");
+    const unrestricted = enforceScopeAndRollback(snap, ["allowed.txt"], false, {
+      allowUnrestricted: true,
+    });
+    assert.equal(unrestricted.checked, false);
+    assert.equal(unrestricted.reason, "unrestricted");
+    assert.equal(fs.readFileSync(path.join(tmpRepo, "outside.txt"), "utf8"), "hacked\n");
+
+    // readOnly always enforces rollback even with allowUnrestricted.
+    fs.writeFileSync(path.join(tmpRepo, "outside.txt"), "orig\n", "utf8");
+    const snap2 = captureRepoSnapshot(tmpRepo);
+    fs.writeFileSync(path.join(tmpRepo, "outside.txt"), "hacked-again\n", "utf8");
+    const ro = enforceScopeAndRollback(snap2, ["allowed.txt"], true, {
+      allowUnrestricted: true,
+    });
+    assert.equal(ro.checked, true);
+    assert.equal(fs.readFileSync(path.join(tmpRepo, "outside.txt"), "utf8"), "orig\n");
+    assert.ok(ro.rolledBack.some((x) => x.includes("outside.txt")));
+  });
+
+  // Cancel signal from another conversation (same cwd) must not kill this worker.
+  await withTmp("pig-batch5-cancel-", async (tmp) => {
+    const stateRoot = mkTmp("pig-batch5-cancel-state-");
+    const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    try {
+      let capturedAgent = null;
+      const Agent = createMockAgentClass({
+        onPrompt: async (agent) => {
+          capturedAgent = agent;
+          const cancelDir = path.join(stateRoot, "cancel");
+          fs.mkdirSync(cancelDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(cancelDir, "last-cancel.json"),
+            JSON.stringify({
+              canceledAtMs: Date.now(),
+              conversationId: "conv-other",
+              cwd: path.resolve(tmp),
+              reason: "USER_CANCELED",
+            }),
+            "utf8"
+          );
+          await delay(600);
+        },
+      });
+      const res = await runPiWorkerTask(
+        {
+          task: "Inspect only",
+          provider: "mock-prov",
+          model: "mock-model",
+          read_only: true,
+          cwd: tmp,
+        },
+        {
+          extra: { _meta: { conversationId: "conv-mine" } },
+          stateRoot,
+          logger: silentLogger,
+          deps: makeWorkerDeps({ Agent }),
+        }
+      );
+      assert.equal(res.isError, false, res.content?.[0]?.text);
+      assert.match(res.content[0].text, /status: 0/);
+      assert.equal(capturedAgent?.aborted, false);
+    } finally {
+      rmDir(stateRoot);
+    }
+  });
+
+  // Hook must honor PIG_CONFIG_PATH and protect the custom config file itself.
+  await withTmp("pig-batch5-hook-", async (tmp) => {
+    const customCfg = path.join(tmp, "custom-config.json");
+    fs.writeFileSync(
+      customCfg,
+      JSON.stringify({ antigravityCodeEdit: { mode: "strict" } }, null, 2),
+      "utf8"
+    );
+    const workTarget = path.join(tmp, "src", "a.ts");
+    const strict = runHook(
+      {
+        hookEventName: "PreToolUse",
+        toolCall: { name: "edit_file", args: { Path: workTarget } },
+      },
+      { PIG_CONFIG_PATH: customCfg }
+    );
+    assert.equal(strict.decision, "deny");
+    assert.match(strict.reason, /严格模式拦截/);
+
+    const selfProtected = runHook(
+      {
+        hookEventName: "PreToolUse",
+        toolCall: { name: "write_file", args: { Path: customCfg } },
+      },
+      { PIG_CONFIG_PATH: customCfg }
+    );
+    assert.equal(selfProtected.decision, "deny");
+    assert.match(selfProtected.reason, /防篡改/);
+  });
+});
+
+await test("Batch 5: project cleanup, ledger rotation & update regressions", async () => {
+  // Corrupt project registry must not trigger deletion of registered project data.
+  await withTmp("pig-batch5-projects-", async (tmp) => {
+    const stateRoot = path.join(tmp, "state");
+    fs.mkdirSync(stateRoot, { recursive: true });
+    const projectsDir = path.join(tmp, "projects");
+    fs.mkdirSync(projectsDir, { recursive: true });
+    const rootA = path.join(tmp, "ProjectA");
+    const rootB = path.join(tmp, "ProjectB");
+    fs.mkdirSync(rootA, { recursive: true });
+    fs.mkdirSync(rootB, { recursive: true });
+    const writeProject = (file, id, name, root) =>
+      fs.writeFileSync(
+        path.join(projectsDir, file),
+        JSON.stringify({
+          id,
+          name,
+          projectResources: { resources: [{ folderUri: pathToFileUri(root) }] },
+        }),
+        "utf8"
+      );
+    writeProject("a.json", "proj-a", "ProjectA", rootA);
+    writeProject("b.json", "proj-b", "ProjectB", rootB);
+
+    const baseline = loadAntigravityProjects(projectsDir);
+    assert.equal(baseline.hasParseErrors, false);
+    syncKnownProjectsAndCleanupDeleted(stateRoot, baseline);
+
+    const dataB = ensureProjectDataDir(rootB);
+    const markerB = path.join(dataB, "usage-ledger.jsonl");
+    fs.writeFileSync(markerB, '{"ts":1}\n', "utf8");
+
+    fs.writeFileSync(path.join(projectsDir, "b.json"), "{ broken json", "utf8");
+    const corrupted = loadAntigravityProjects(projectsDir);
+    assert.equal(corrupted.hasParseErrors, true);
+    assert.deepEqual(corrupted.projects.map((p) => p.id), ["proj-a"]);
+
+    const cleanup = syncKnownProjectsAndCleanupDeleted(stateRoot, corrupted);
+    assert.deepEqual(cleanup.removedProjectDataDirs, []);
+    assert.equal(fs.existsSync(markerB), true, "corrupt registry must not delete project data");
+    const known = JSON.parse(
+      fs.readFileSync(path.join(stateRoot, "known-projects.json"), "utf8")
+    );
+    assert.equal(Object.prototype.hasOwnProperty.call(known, "proj-b"), true);
+  });
+
+  // Consecutive ledger rotations must merge and preserve recent archive history.
+  await withTmp("pig-batch5-rotate-", async (stateRoot) => {
+    const now = Date.now();
+    const DAY = 24 * 60 * 60 * 1000;
+    const ledgerPath = getLedgerPath(stateRoot);
+    const archivePath = `${ledgerPath}.1`;
+    const rec = (ts, provider, tokens) =>
+      JSON.stringify({ ts, provider, model: "m", inputTokens: tokens, status: "0" });
+
+    fs.writeFileSync(ledgerPath, `${rec(now - 10 * DAY, "arch-a", 100)}\n`, "utf8");
+    assert.equal(rotateLedgerIfNeeded(stateRoot, now, 10), true);
+    assert.match(fs.readFileSync(archivePath, "utf8"), /arch-a/);
+
+    fs.writeFileSync(
+      ledgerPath,
+      `${rec(now - 5 * DAY, "arch-b", 200)}\n${rec(now - 200 * DAY, "arch-old", 999)}\n`,
+      "utf8"
+    );
+    assert.equal(rotateLedgerIfNeeded(stateRoot, now, 10), true);
+    const archived = fs
+      .readFileSync(archivePath, "utf8")
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((l) => JSON.parse(l));
+    assert.deepEqual(
+      archived.map((r) => r.provider),
+      ["arch-a", "arch-b"],
+      "second rotation must keep first archive record within 180d"
+    );
+    assert.equal(archived.some((r) => r.provider === "arch-old"), false);
+  });
+
+  // Fresh cache with hasUpdate=true + autoUpdate=true must still trigger apply.
+  await withTmp("pig-batch5-update-cache-", async (tmp) => {
+    const repoDir = path.join(tmp, "repo");
+    const pluginRoot = path.join(repoDir, "plugins", "pig-ravity");
+    const stateRoot = path.join(tmp, "state");
+    fs.mkdirSync(path.join(repoDir, ".git"), { recursive: true });
+    fs.mkdirSync(pluginRoot, { recursive: true });
+    fs.mkdirSync(stateRoot, { recursive: true });
+    fs.writeFileSync(
+      path.join(pluginRoot, "plugin.json"),
+      JSON.stringify({ name: "pig-ravity", version: "2.0.0" }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(pluginRoot, "install-meta.json"),
+      JSON.stringify({ version: "2.0.0", commit: "aaaaaaa" }),
+      "utf8"
+    );
+    const now = Date.now();
+    fs.writeFileSync(
+      path.join(stateRoot, "update-check.json"),
+      JSON.stringify({
+        source: "github",
+        checkedAtMs: now,
+        currentVersion: "2.0.0",
+        currentCommit: "aaaaaaa",
+        latestVersion: "2.1.0",
+        latestCommit: "bbbbbbb",
+        hasUpdate: true,
+      }),
+      "utf8"
+    );
+    let fetchCalls = 0;
+    const fetchImpl = async () => {
+      fetchCalls += 1;
+      throw new Error("cached auto-update must not fetch metadata");
+    };
+
+    const noAuto = await checkForPluginUpdate({
+      pluginRoot,
+      stateRoot,
+      nowMs: now + 60_000,
+      autoUpdate: false,
+      fetchImpl,
+      logger: silentLogger,
+    });
+    assert.equal(noAuto.cached, true);
+    assert.equal(noAuto.autoUpdateSkipped, undefined);
+    assert.equal(fetchCalls, 0);
+
+    const auto = await checkForPluginUpdate({
+      pluginRoot,
+      stateRoot,
+      nowMs: now + 120_000,
+      autoUpdate: true,
+      fetchImpl,
+      logger: silentLogger,
+    });
+    assert.equal(auto.cached, true);
+    assert.equal(auto.autoUpdateSkipped, "dev_repo");
+    assert.equal(fetchCalls, 0);
+  });
+
+  // applyPluginUpdate preserves sourceRepoDir and never falls back to stale commit.
+  await withTmp("pig-batch5-update-apply-", async (tmp) => {
+    const pluginRoot = path.join(tmp, "installed", "pig-ravity");
+    const stateRoot = path.join(pluginRoot, "state");
+    fs.mkdirSync(pluginRoot, { recursive: true });
+    fs.mkdirSync(stateRoot, { recursive: true });
+    fs.writeFileSync(
+      path.join(pluginRoot, "plugin.json"),
+      JSON.stringify({ name: "pig-ravity", version: "2.0.0" }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(pluginRoot, "install-meta.json"),
+      JSON.stringify({
+        version: "2.0.0",
+        commit: "oldcomm",
+        sourceRepoDir: "/original/source/repo",
+        installedAt: "2024-01-01T00:00:00.000Z",
+      }),
+      "utf8"
+    );
+    const applied = await applyPluginUpdate({
+      pluginRoot,
+      stateRoot,
+      source: GITHUB_UPDATE_SOURCE,
+      latestVersion: "2.1.0",
+      allowInRepo: true,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => Buffer.from("fake-tarball", "utf8"),
+      }),
+      extractTarImpl: async ({ extractDir }) => {
+        const root = path.join(extractDir, "PiG-ravity-main", "plugins", "pig-ravity");
+        fs.mkdirSync(root, { recursive: true });
+        fs.writeFileSync(
+          path.join(root, "plugin.json"),
+          JSON.stringify({ name: "pig-ravity", version: "2.1.0" }),
+          "utf8"
+        );
+      },
+      logger: silentLogger,
+    });
+    assert.equal(applied.ok, true, applied.error);
+    assert.equal(applied.commit, "");
+    const meta = JSON.parse(
+      fs.readFileSync(path.join(pluginRoot, "install-meta.json"), "utf8")
+    );
+    assert.equal(meta.version, "2.1.0");
+    assert.equal(meta.commit, "");
+    assert.equal(meta.sourceRepoDir, "/original/source/repo");
+  });
+});
+
+await test("Batch 5: repo map & symbol extraction regressions", async () => {
+  // subdir: "." must resolve to scan root rather than EMPTY.
+  await withTmp("pig-batch5-map-dot-", async (tmp) => {
+    fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, "src", "a.ts"),
+      "export function alpha() {}\n",
+      "utf8"
+    );
+    const generated = await generateRepoMap({ cwd: tmp, subdir: ".", generate: true });
+    assert.equal(generated.stats.empty, false);
+    assert.equal(generated.stats.totalFiles, 1);
+    assert.match(generated.text, /src\/a\.ts \| fn alpha/);
+    const cached = await generateRepoMap({ cwd: tmp, subdir: "." });
+    assert.equal(cached.stats.empty, false);
+    assert.equal(cached.stats.cacheHits, 1);
+  });
+
+  // "..foo" directory is a legitimate subdir name, not traversal.
+  await withTmp("pig-batch5-map-dotdotfoo-", async (tmp) => {
+    fs.mkdirSync(path.join(tmp, "..foo"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, "..foo", "file.ts"),
+      "export function dotDotFoo() {}\n",
+      "utf8"
+    );
+    const res = await generateRepoMap({ cwd: tmp, subdir: "..foo", generate: true });
+    assert.equal(res.stats.totalFiles, 1);
+    assert.match(res.text, /\.\.foo\/file\.ts \| fn dotDotFoo/);
+  });
+
+  // Shared .pig-ravity cache: subdir scan must not prune main project keys; deleted files prune.
+  await withTmp("pig-batch5-map-shared-", async (tmp) => {
+    const mainRoot = path.join(tmp, "MainProj");
+    const subDir = path.join(mainRoot, "sub");
+    const projectsDir = path.join(tmp, "projects");
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.mkdirSync(projectsDir, { recursive: true });
+    initGitRepo(mainRoot);
+    fs.writeFileSync(path.join(mainRoot, "root.ts"), "export const root = 1;\n", "utf8");
+    fs.writeFileSync(path.join(subDir, "inner.ts"), "export function inner() {}\n", "utf8");
+    fs.writeFileSync(path.join(mainRoot, "gone.ts"), "export const gone = 1;\n", "utf8");
+    git(mainRoot, ["add", "."]);
+    git(mainRoot, ["commit", "-m", "init"]);
+    fs.writeFileSync(
+      path.join(projectsDir, "main.json"),
+      JSON.stringify({
+        id: "proj-main",
+        name: "MainProj",
+        projectResources: { resources: [{ folderUri: pathToFileUri(mainRoot) }] },
+      }),
+      "utf8"
+    );
+    const cacheJson = path.join(getProjectDataDir(mainRoot), "repo-map.json");
+
+    await generateRepoMap({
+      cwd: mainRoot,
+      antigravityProjectsDir: projectsDir,
+      generate: true,
+    });
+    const initialCache = JSON.parse(fs.readFileSync(cacheJson, "utf8"));
+    assert.ok(initialCache.files["root.ts"]);
+    assert.ok(initialCache.files["sub/inner.ts"]);
+    assert.ok(initialCache.files["gone.ts"]);
+
+    await generateRepoMap({
+      cwd: subDir,
+      antigravityProjectsDir: projectsDir,
+      generate: true,
+    });
+    const afterSub = JSON.parse(fs.readFileSync(cacheJson, "utf8"));
+    assert.ok(afterSub.files["root.ts"], "subdir cwd scan must not prune main project cache");
+    assert.ok(afterSub.files["sub/inner.ts"]);
+    assert.ok(afterSub.files["gone.ts"]);
+
+    fs.rmSync(path.join(mainRoot, "gone.ts"));
+    await generateRepoMap({
+      cwd: mainRoot,
+      antigravityProjectsDir: projectsDir,
+      generate: true,
+    });
+    const afterDelete = JSON.parse(fs.readFileSync(cacheJson, "utf8"));
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(afterDelete.files, "gone.ts"),
+      false,
+      "deleted tracked file must be pruned"
+    );
+    assert.ok(afterDelete.files["root.ts"]);
+    assert.ok(afterDelete.files["sub/inner.ts"]);
+  });
+
+  // .vue with both <script> and <script setup> extracts symbols from all blocks.
+  const vueSource = [
+    '<script lang="ts">',
+    'export const answer = 42;',
+    'export interface Props { a: string }',
+    "</script>",
+    '<script setup lang="ts">',
+    "import { ref } from 'vue';",
+    "export function onClick() {}",
+    "export class Widget {}",
+    "</script>",
+  ].join("\n");
+  const vueSymbols = extractSymbolsFromSource("Comp.vue", vueSource);
+  for (const sym of ["const answer", "interface Props", "fn onClick", "class Widget"]) {
+    assert.ok(
+      vueSymbols.includes(sym),
+      `expected ${sym} in [${vueSymbols.join(", ")}]`
+    );
+  }
+
+  // Extensionless file named "build" must survive while ignored directories are filtered.
+  await withTmp("pig-batch5-map-build-", async (tmp) => {
+    fs.writeFileSync(path.join(tmp, "build"), "plain script content\n", "utf8");
+    fs.mkdirSync(path.join(tmp, "dist"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, "dist", "ignored.js"),
+      "export function ignored() {}\n",
+      "utf8"
+    );
+    const res = await generateRepoMap({ cwd: tmp, generate: true });
+    assert.match(res.text, /^build$/m, "extensionless file build must be included");
+    assert.equal(res.text.includes("dist/ignored.js"), false);
+  });
 });
 
 console.log(`\nAll ${passed} PiG-ravity test suites finished (exitCode=${process.exitCode ?? 0}).`);
