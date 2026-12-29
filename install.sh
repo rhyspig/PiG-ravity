@@ -158,7 +158,6 @@ for srv_file in \
   config.mjs \
   scope-guard.mjs \
   projects.mjs \
-  repo-map.mjs \
   update-check.mjs \
   worker.mjs \
   stats.mjs \
@@ -168,7 +167,7 @@ for srv_file in \
 done
 
 # --- Clean up obsolete server files left by older versions -----------------
-for old_srv in usage.mjs usage-app.html; do
+for old_srv in usage.mjs usage-app.html repo-map.mjs; do
   old_path="${PLUGIN_TARGET}/server/${old_srv}"
   if [[ -e "${old_path}" ]]; then
     if [[ "${DRY_RUN}" == "1" ]]; then
@@ -243,7 +242,6 @@ const srv = {
   args: [process.env.SERVER_ENTRY],
   enabledTools: [
     "pig_list_providers",
-    "pig_repo_map",
     "pig_run",
     "pig_dashboard",
     "pig_ui_get_state",
@@ -298,7 +296,7 @@ PiG-ravity deployment complete! (Auto-enabled, zero external CLI needed)
   Config  : ${CONFIG_DST}
   Rules   : ${PLUGIN_TARGET}/rules/AGENTS.md (always active)
   Hook    : ${PLUGIN_TARGET}/hooks.json (ask guard + Stop cancel sync)
-  Tools   : pig_list_providers, pig_repo_map, pig_run, pig_dashboard, pig_ui_get_state, pig_ui_save_config, pig_ui_set_credential, pig_ui_test_provider
+  Tools   : pig_list_providers, pig_run, pig_dashboard, pig_ui_get_state, pig_ui_save_config, pig_ui_set_credential, pig_ui_test_provider
   Logs    : ${PLUGIN_TARGET}/state/mcp.log (<= 1 MB rolling)
   Next    : 打开 Antigravity 侧栏「PiG-ravity」面板 →「配置」页，选择 43+ 内置或自定义供应商并填入 API Key 即可使用（插件已默认自动启用）
 ==========================================

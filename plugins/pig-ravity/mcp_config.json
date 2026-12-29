@@ -7,7 +7,6 @@
       ],
       "enabledTools": [
         "pig_list_providers",
-        "pig_repo_map",
         "pig_run",
         "pig_dashboard",
         "pig_ui_get_state",

@@ -121,7 +121,6 @@ foreach ($srvFile in @(
     "config.mjs",
     "scope-guard.mjs",
     "projects.mjs",
-    "repo-map.mjs",
     "update-check.mjs",
     "worker.mjs",
     "stats.mjs",
@@ -132,7 +131,7 @@ foreach ($srvFile in @(
 }
 
 # --- Clean up obsolete server files left by older versions -----------------
-foreach ($oldSrv in @("usage.mjs", "usage-app.html")) {
+foreach ($oldSrv in @("usage.mjs", "usage-app.html", "repo-map.mjs")) {
   $oldPath = Join-Path $PluginTarget "server\$oldSrv"
   if (Test-Path $oldPath) {
     if ($DryRun) {
@@ -211,7 +210,6 @@ if ($DryRun) {
     args           = @($ServerEntry)
     enabledTools   = @(
       "pig_list_providers",
-      "pig_repo_map",
       "pig_run",
       "pig_dashboard",
       "pig_ui_get_state",
@@ -284,7 +282,7 @@ Write-Host "  Plugin  : $PluginTarget"
 Write-Host "  Config  : $ConfigTarget"
 Write-Host "  Rules   : $PluginTarget\rules\AGENTS.md (always active)"
 Write-Host "  Hook    : $PluginTarget\hooks.json (ask guard + Stop cancel sync)"
-Write-Host "  Tools   : pig_list_providers, pig_repo_map, pig_run, pig_dashboard, pig_ui_get_state, pig_ui_save_config, pig_ui_set_credential, pig_ui_test_provider"
+Write-Host "  Tools   : pig_list_providers, pig_run, pig_dashboard, pig_ui_get_state, pig_ui_save_config, pig_ui_set_credential, pig_ui_test_provider"
 Write-Host "  Logs    : $PluginTarget\state\mcp.log (<= 1 MB rolling)"
 Write-Host "  Next    : 打开 Antigravity 侧栏「PiG-ravity」面板 →「配置」页，选择 43+ 内置或自定义供应商并填入 API Key 即可使用（插件已默认自动启用）"
 Write-Host "=========================================="

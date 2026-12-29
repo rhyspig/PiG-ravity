@@ -728,6 +728,9 @@ export async function applyPluginUpdate({
         );
       }
     }
+    for (const obsolete of ["usage.mjs", "usage-app.html", "repo-map.mjs"]) {
+      fs.rmSync(path.join(destServerDir, obsolete), { force: true });
+    }
 
     const newLockHash = sha256File(path.join(destServerDir, "package-lock.json"));
     const commit = resolveUpdateCommit({

@@ -24,11 +24,10 @@ cd ../ui-src && npm ci
 | `plugins/pig-ravity/config.json` | 默认配置：默认供应商/模型、思考强度、步数与超时上限、写入拦截模式、自定义供应商 |
 | `plugins/pig-ravity/rules/AGENTS.md` | 常驻协作规则（分工边界、工具使用约束） |
 | `plugins/pig-ravity/hooks.json`、`hooks/block-code-writes.mjs` | 写入拦截（`ask` / `strict` / `allow`）、同轮确认记忆与 `Stop` 取消同步 |
-| `plugins/pig-ravity/server/server.mjs` | MCP Server 入口与工具注册（`pig_repo_map`、`pig_run`、`pig_dashboard` 及 UI 辅助工具） |
+| `plugins/pig-ravity/server/server.mjs` | MCP Server 入口与工具注册（`pig_run`、`pig_dashboard` 及 UI 辅助工具） |
 | `plugins/pig-ravity/server/config.mjs` | 配置加载、校验、深度合并、供应商与模型解析 |
 | `plugins/pig-ravity/server/credentials.mjs` | API Key 独立凭据存储（`state/credentials.json`，权限 `0600`） |
 | `plugins/pig-ravity/server/worker.mjs` | 进程内轻量 Pi 员工执行器（只读/写任务工具集、步数超时限制、同步中止） |
-| `plugins/pig-ravity/server/repo-map.mjs` | 零 LLM 静态代码地图与增量缓存 |
 | `plugins/pig-ravity/server/scope-guard.mjs` | `allowed_files` 白名单校验与 Git 快照事后回滚 |
 | `plugins/pig-ravity/server/stats.mjs` | 调用统计与本地费用估算 |
 | `plugins/pig-ravity/server/logger.mjs` | 轻量轮转日志与密钥脱敏 |

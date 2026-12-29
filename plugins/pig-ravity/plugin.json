@@ -2,7 +2,7 @@
   "name": "pig-ravity",
   "displayName": "PiG-ravity",
   "version": "2.0.0",
-  "description": "Antigravity × Pi execution bridge: Antigravity plans, verifies and commits while an in-process Pi worker executes tightly-scoped steps across 43+ built-in and custom Pi-AI providers. Provides run-scoped isolation with an allowed_files whitelist, Git rollback and a read-only mode without shell access; a project-level incremental symbol index (.pig-ravity repo map); local invocation statistics with a graphical configuration dashboard; and GitHub-based update detection with automatic updates.",
+  "description": "Antigravity × Pi execution bridge: Antigravity plans, verifies and commits while an in-process Pi worker executes tightly-scoped steps across 43+ built-in and custom Pi-AI providers. Provides run-scoped isolation with an allowed_files whitelist, Git rollback and a read-only mode without shell access; local invocation statistics with a graphical configuration dashboard; and GitHub-based update detection with automatic updates.",
   "logo": "assets/logo.png",
   "author": "RhysPig",
   "homepage": "https://github.com/rhyspig/PiG-ravity",

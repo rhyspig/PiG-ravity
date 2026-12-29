@@ -86,7 +86,7 @@ chmod +x ./install.sh
 
 > [!NOTE]
 > - API Key 独立存储在 `~/.gemini/config/plugins/pig-ravity/state/credentials.json`（不会写入 `config.json`），同时也会自动读取系统环境变量。
-> - 各项目的运行数据（代码地图缓存、调用账本、Worker 报告、会话与锁文件）存放在项目根目录的 `.pig-ravity/` 中，插件会自动将该目录写入本地 `.git/info/exclude`，不污染仓库的 Git 状态，也不会修改 `.gitignore`。
+> - 各项目的运行数据（调用账本、Worker 报告、会话与锁文件）存放在项目根目录的 `.pig-ravity/` 中，插件会自动将该目录写入本地 `.git/info/exclude`，不污染仓库的 Git 状态，也不会修改 `.gitignore`。
 > - 支持在面板「配置」页通过 **导出 / 导入** 分享包含模型、思考强度、步数超时、自动更新与写入拦截的配置档案（自动剥离 API Key 与认证头，参考 `templates/model-config.json`）。
 
 ---
@@ -99,7 +99,6 @@ chmod +x ./install.sh
 | **多供应商模型适配** | 支持 43+ Pi-AI 内置供应商，并可添加自定义 OpenAI / Anthropic / Google 兼容端点；默认供应商与模型在面板中配置，不绑定任何单一供应商。 |
 | **本地调用统计与可视化** | 按 24h / 7d / 30d / 全部区间展示调用次数、Token 用量、成功率、按模型与项目分布，以及基于本地价格的费用估算；数据仅保存在本地。 |
 | **作用域隔离与只读保护** | `read_only` 模式仅挂载 `read` / `grep` / `find` / `ls` 四个只读工具，不挂载 shell；写任务通过 `allowed_files` 白名单事前拦截配合 Git 快照事后回滚，限制修改范围。 |
-| **增量符号索引（Repo Map）** | 按 `mtime` 增量解析多语言导出符号与目录结构，遵循 `.gitignore`，不调用大模型；索引数据存放在项目根目录的 `.pig-ravity/`。索引为空且未标记跳过时返回 `status=EMPTY`；不论项目大小，每个项目首次进入或首次派发 `pig_run` 前都会强制要求通过 `ask_question` 询问用户是否建立索引（每个项目仅询问一次），用户同意则传入 `generate: true` 建立索引，拒绝则传入 `skip: true` 记录本项目跳过。 |
 | **GitHub 自动更新** | 以 GitHub 仓库作为唯一更新源，支持后台周期性检测并自动更新，也可在面板中手动触发；更新过程保留用户已有配置与凭据。 |
 
 ---

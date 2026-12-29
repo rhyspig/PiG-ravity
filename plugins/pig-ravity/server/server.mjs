@@ -29,7 +29,6 @@ import {
 import { isPlainObject } from "./fs-utils.mjs";
 import { setStoredApiKey, deleteStoredApiKey } from "./credentials.mjs";
 import { createLogger } from "./logger.mjs";
-import { checkRepoMapCache, generateRepoMap } from "./repo-map.mjs";
 import { aggregatePluginStats, VALID_RANGES } from "./stats.mjs";
 import {
   abortAllActiveWorkers,
@@ -85,44 +84,6 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {},
-      additionalProperties: false,
-    },
-  },
-  {
-    name: "pig_repo_map",
-    description:
-      "Fast, zero-LLM incremental repository map (paths + exported classes/functions/interfaces/types, respecting .gitignore). Call before pig_run to locate exact files and symbols without wasting orchestrator tokens. When it returns status=EMPTY, regardless of project size you MUST first call the host ask_question tool to ask the user whether to build the index; pass generate: true if the user agrees, or skip: true if the user declines so subsequent pig_run calls will not ask again.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        cwd: {
-          type: "string",
-          description: "Workspace repository root path.",
-        },
-        subdir: {
-          type: "string",
-          description: "Optional subdirectory relative to cwd to focus the map.",
-        },
-        max_lines: {
-          type: "number",
-          description: "Optional max file lines to return (default 250, max 800).",
-        },
-        refresh: {
-          type: "boolean",
-          description: "Set true to bypass incremental mtime cache and re-parse all files.",
-        },
-        generate: {
-          type: "boolean",
-          description:
-            "Set true (only after the user confirms via ask_question) to generate and persist the index into <project>/.pig-ravity/.",
-        },
-        skip: {
-          type: "boolean",
-          description:
-            "Set true only after the user declines building the index via ask_question, so subsequent pig_run calls in this project will not ask again.",
-        },
-      },
-      required: ["cwd"],
       additionalProperties: false,
     },
   },
@@ -556,8 +517,6 @@ export async function executeToolCall(
     resolvePiModel: deps?.resolvePiModel || resolvePiModel,
     resolveKey: deps?.resolveProviderApiKey || resolveProviderApiKey,
     getBuiltinEnvMap: deps?.getBuiltinProviderEnvMap || getBuiltinProviderEnvMap,
-    generateRepoMap: deps?.generateRepoMap || generateRepoMap,
-    checkRepoMap: deps?.checkRepoMapCache || checkRepoMapCache,
     runWorker: deps?.runPiWorkerTask || runPiWorkerTask,
     setKey: deps?.setStoredApiKey || setStoredApiKey,
     deleteKey: deps?.deleteStoredApiKey || deleteStoredApiKey,
@@ -600,40 +559,7 @@ export async function executeToolCall(
       };
     }
 
-    if (name === "pig_repo_map") {
-      const res = await fns.generateRepoMap({
-        cwd: a.cwd,
-        subdir: a.subdir ?? "",
-        maxLines: typeof a.max_lines === "number" ? a.max_lines : undefined,
-        refresh: a.refresh === true,
-        generate: a.generate === true,
-        skip: a.skip === true,
-        stateRoot,
-      });
-      activeLogger.info("tool.pig_repo_map", res?.stats);
-      return { content: [{ type: "text", text: res.text }] };
-    }
-
     if (name === "pig_run") {
-      if (!a.session_id) {
-        const gateCwd =
-          typeof a.cwd === "string" && a.cwd.trim() ? a.cwd.trim() : process.cwd();
-        if (fs.existsSync(gateCwd)) {
-          const mapInfo = fns.checkRepoMap({ cwd: gateCwd });
-          if (mapInfo?.empty === true && mapInfo?.skipped !== true) {
-            return errorResult(
-              [
-                "REPO_MAP_NOT_INITIALIZED",
-                "action_required=ASK_USER_VIA_ASK_QUESTION",
-                `cwd=${gateCwd}`,
-                "hint=本项目尚未建立代码地图索引。请立即调用 Antigravity 的 ask_question 工具询问用户是否建立项目索引：",
-                "1) 用户同意 → 调用 pig_repo_map({ cwd, generate: true }) 建立索引后重试 pig_run；",
-                "2) 用户拒绝 → 调用 pig_repo_map({ cwd, skip: true }) 记录本项目跳过后重试 pig_run（每个项目仅询问一次）。",
-              ].join("\n")
-            );
-          }
-        }
-      }
       const progressToken = extra?._meta?.progressToken;
       const sendNotificationFn =
         typeof extra?.sendNotification === "function" ? extra.sendNotification : null;
