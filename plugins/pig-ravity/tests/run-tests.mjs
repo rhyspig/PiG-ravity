@@ -4676,4 +4676,108 @@ await test("Batch 5: repo map & symbol extraction regressions", async () => {
   });
 });
 
+// ===========================================================================
+// 12. pig_run repo-map gate & skip: true
+// ===========================================================================
+
+await test("validateToolArgs enforces pig_repo_map.skip boolean type", () => {
+  const bad = validateToolArgs("pig_repo_map", { cwd: ".", skip: "true" });
+  assert.ok(bad?.isError, "string skip must be rejected");
+  assert.match(bad.content[0].text, /skip must be a boolean/);
+  assert.equal(validateToolArgs("pig_repo_map", { cwd: ".", skip: true }), null);
+  assert.equal(validateToolArgs("pig_repo_map", { cwd: ".", skip: false }), null);
+});
+
+await test("pig_run gate blocks unindexed projects, honors skip: true, generate: true clears skip, and session_id bypasses gate", async () => {
+  const tmp = mkTmp("pig-gate-map-");
+  const stateRoot = mkTmp("pig-gate-state-");
+  try {
+    fs.mkdirSync(path.join(tmp, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, "src", "index.ts"),
+      "export function bootApp() {}\n",
+      "utf8"
+    );
+
+    let workerCalls = 0;
+    const deps = {
+      runPiWorkerTask: async () => {
+        workerCalls += 1;
+        return { content: [{ type: "text", text: "worker-ok" }] };
+      },
+    };
+    const call = (name, args) =>
+      executeToolCall(name, args, { stateRoot, logger: silentLogger, deps });
+
+    // a) Unindexed and unskipped: pig_run is blocked before runWorker (<1ms).
+    const blocked = await call("pig_run", {
+      cwd: tmp,
+      task: "read index",
+      read_only: true,
+    });
+    assert.equal(blocked.isError, true);
+    assert.match(blocked.content[0].text, /REPO_MAP_NOT_INITIALIZED/);
+    assert.match(blocked.content[0].text, /action_required=ASK_USER_VIA_ASK_QUESTION/);
+    assert.match(blocked.content[0].text, /pig_repo_map\(\{ cwd, generate: true \}\)/);
+    assert.match(blocked.content[0].text, /pig_repo_map\(\{ cwd, skip: true \}\)/);
+    assert.equal(workerCalls, 0);
+
+    // Session continuation (session_id) is never gated.
+    const resumed = await call("pig_run", {
+      cwd: tmp,
+      task: "continue",
+      read_only: true,
+      session_id: "sess-existing-1",
+    });
+    assert.equal(resumed.isError, undefined);
+    assert.equal(resumed.content[0].text, "worker-ok");
+    assert.equal(workerCalls, 1);
+
+    // b) User declines: pig_repo_map({ cwd, skip: true }) records the skip.
+    const skipped = await call("pig_repo_map", { cwd: tmp, skip: true });
+    assert.match(skipped.content[0].text, /status=SKIPPED/);
+    assert.equal(skipped.content[0].text.includes("action_required=ASK_USER_VIA_ASK_QUESTION"), false);
+    const statePath = path.join(getProjectDataDir(tmp), "repo-map-state.json");
+    assert.equal(fs.existsSync(statePath), true);
+    assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).skipped, true);
+
+    // Subsequent default repo map call stays SKIPPED without asking again.
+    const afterSkipMap = await call("pig_repo_map", { cwd: tmp });
+    assert.match(afterSkipMap.content[0].text, /status=SKIPPED/);
+    assert.equal(afterSkipMap.content[0].text.includes("action_required=ASK_USER_VIA_ASK_QUESTION"), false);
+
+    // New pig_run now passes the gate and invokes runWorker.
+    const allowedAfterSkip = await call("pig_run", {
+      cwd: tmp,
+      task: "read index",
+      read_only: true,
+    });
+    assert.equal(allowedAfterSkip.isError, undefined);
+    assert.equal(allowedAfterSkip.content[0].text, "worker-ok");
+    assert.equal(workerCalls, 2);
+
+    // c) User later accepts: generate: true clears the skip marker and builds index.
+    const generated = await call("pig_repo_map", { cwd: tmp, generate: true });
+    assert.match(generated.content[0].text, /src\/index\.ts/);
+    assert.equal(fs.existsSync(statePath), false, "generate: true must clear repo-map-state.json");
+    assert.equal(
+      fs.existsSync(path.join(getProjectDataDir(tmp), "repo-map.json")),
+      true
+    );
+
+    // pig_run remains allowed after generation.
+    const allowedAfterGenerate = await call("pig_run", {
+      cwd: tmp,
+      task: "read index again",
+      read_only: true,
+    });
+    assert.equal(allowedAfterGenerate.isError, undefined);
+    assert.equal(allowedAfterGenerate.content[0].text, "worker-ok");
+    assert.equal(workerCalls, 3);
+  } finally {
+    rmDir(tmp);
+    rmDir(stateRoot);
+  }
+});
+
 console.log(`\nAll ${passed} PiG-ravity test suites finished (exitCode=${process.exitCode ?? 0}).`);

@@ -7,7 +7,7 @@ import {
   getProjectDataDir,
   resolveProjectDataRoot,
 } from "./projects.mjs";
-import { isPlainObject, makeTmpPath, readJsonSafeSync } from "./fs-utils.mjs";
+import { isPlainObject, makeTmpPath, readJsonSafeSync, writeJsonAtomicSync } from "./fs-utils.mjs";
 
 const execFileAsync = promisify(execFile);
 
@@ -282,6 +282,9 @@ function loadRepoMapCacheState(cwd, { subdir = "", antigravityProjectsDir } = {}
   const cacheDir = getProjectDataDir(projectRoot);
   const cacheJsonPath = path.join(cacheDir, "repo-map.json");
   const cacheTxtPath = path.join(cacheDir, "repo-map.txt");
+  const statePath = path.join(cacheDir, "repo-map-state.json");
+  const stateObj = readJsonSafeSync(statePath);
+  const skipped = Boolean(stateObj?.skipped === true);
   // Shared .pig-ravity cache is keyed relative to projectRoot so scans from
   // nested cwds never collide with (or prune) the main project's keys.
   const relFromProjectPrefix = isInsideBaseDir(projectRoot, rootDir)
@@ -307,16 +310,19 @@ function loadRepoMapCacheState(cwd, { subdir = "", antigravityProjectsDir } = {}
     cacheDir,
     cacheJsonPath,
     cacheTxtPath,
+    statePath,
+    skipped,
     prefix,
     keyPrefix,
     cache,
   };
 }
 
-function buildRepoMapCacheInfo({ cacheDir, cacheJsonPath, cacheTxtPath, prefix, cache }) {
+function buildRepoMapCacheInfo({ cacheDir, cacheJsonPath, cacheTxtPath, prefix, cache, skipped }) {
   const base = {
     exists: false,
     empty: true,
+    skipped: Boolean(skipped),
     cacheDir,
     cacheJsonPath,
     cacheTxtPath,
@@ -343,6 +349,7 @@ function buildRepoMapCacheInfo({ cacheDir, cacheJsonPath, cacheTxtPath, prefix, 
   return {
     exists: true,
     empty: scopedKeys.length === 0,
+    skipped: Boolean(skipped),
     cacheDir,
     cacheJsonPath,
     cacheTxtPath,
@@ -363,6 +370,7 @@ export async function generateRepoMap({
   maxLines = 250,
   refresh = false,
   generate = false,
+  skip = false,
   stateRoot,
   antigravityProjectsDir,
 }) {
@@ -397,22 +405,73 @@ export async function generateRepoMap({
     antigravityProjectsDir,
   });
   const cacheInfo = buildRepoMapCacheInfo(cacheState);
+  const emptyLabel = `${rootDir.replaceAll("\\", "/")}${subdir ? ` / ${subdir}` : ""}`;
+  const emptyCacheJson = cacheInfo.cacheJsonPath.replaceAll("\\", "/");
+  if (skip && !generate && !refresh) {
+    ensureProjectDataDir(cacheState.projectRoot);
+    writeJsonAtomicSync(cacheState.statePath, {
+      skipped: true,
+      updatedAt: new Date().toISOString(),
+    });
+    const elapsedMs = Date.now() - startedAt;
+    return {
+      text: [
+        `# Repo Map (${emptyLabel})`,
+        "status=SKIPPED",
+        `cache=${emptyCacheJson}`,
+        "hint=已记录本项目跳过索引，后续 pig_run 不再重复询问。",
+        "",
+      ].join("\n"),
+      stats: {
+        empty: true,
+        generated: false,
+        skipped: true,
+        totalFiles: 0,
+        shownLines: 0,
+        parsedCount: 0,
+        cacheHits: 0,
+        elapsedMs,
+        cachePath: emptyCacheJson,
+      },
+    };
+  }
   if (!generate && !refresh && cacheInfo.empty) {
     const elapsedMs = Date.now() - startedAt;
-    const emptyLabel = `${rootDir.replaceAll("\\", "/")}${subdir ? ` / ${subdir}` : ""}`;
-    const emptyCacheJson = cacheInfo.cacheJsonPath.replaceAll("\\", "/");
+    if (cacheInfo.skipped === true) {
+      return {
+        text: [
+          `# Repo Map (${emptyLabel})`,
+          "status=SKIPPED",
+          `cache=${emptyCacheJson}`,
+          "hint=用户已拒绝建立本项目索引，不再重复询问。",
+          "",
+        ].join("\n"),
+        stats: {
+          empty: true,
+          generated: false,
+          skipped: true,
+          totalFiles: 0,
+          shownLines: 0,
+          parsedCount: 0,
+          cacheHits: 0,
+          elapsedMs,
+          cachePath: emptyCacheJson,
+        },
+      };
+    }
     return {
       text: [
         `# Repo Map (${emptyLabel})`,
         "status=EMPTY",
         "action_required=ASK_USER_VIA_ASK_QUESTION",
         `cache=${emptyCacheJson}`,
-        "hint=项目 .pig-ravity 中尚未建立代码地图索引。不论项目大小，请立即调用 Antigravity 的 ask_question 工具向用户询问是否需要建立项目索引（选项示例：「(Recommended) 建立索引，后续增量加速」「暂不建立，直接继续任务」）；若用户确认建立，再调用 pig_repo_map 并传入 generate: true；若用户拒绝，则不再生成并直接继续任务。",
+        "hint=项目 .pig-ravity 中尚未建立代码地图索引。不论项目大小，请立即调用 Antigravity 的 ask_question 工具向用户询问是否需要建立项目索引（选项示例：「(Recommended) 建立索引，后续增量加速」「暂不建立，直接继续任务」）；用户同意则传 generate: true 生成索引，用户拒绝则调用 pig_repo_map({ cwd, skip: true }) 记录本项目跳过，后续不再重复询问。",
         "",
       ].join("\n"),
       stats: {
         empty: true,
         generated: false,
+        skipped: false,
         totalFiles: 0,
         shownLines: 0,
         parsedCount: 0,
@@ -522,6 +581,14 @@ export async function generateRepoMap({
     cacheSaved = true;
   } catch {
     // best-effort cache save
+  }
+
+  if ((generate || refresh) && cacheState.statePath) {
+    try {
+      await fs.promises.rm(cacheState.statePath, { force: true });
+    } catch {
+      // best-effort skip-state cleanup
+    }
   }
 
   return {
