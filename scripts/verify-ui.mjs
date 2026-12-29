@@ -27,8 +27,17 @@ try {
 
   const built = fs.readFileSync(tmpOut);
   const committed = fs.readFileSync(committedHtml);
+  const norm = (b) => b.toString("utf8").replace(/\r\n/g, "\n");
 
-  if (built.equals(committed)) {
+  if (built.includes("\r\n")) {
+    console.error(
+      "UI bundle build output contains CRLF line endings; expected LF-only output."
+    );
+    console.error(
+      "Please ensure plugins/pig-ravity/ui-src/build.mjs writes LF line endings."
+    );
+    process.exitCode = 1;
+  } else if (norm(built) === norm(committed)) {
     console.log("UI bundle verified OK");
   } else {
     console.error(

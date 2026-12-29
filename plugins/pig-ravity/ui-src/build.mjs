@@ -7,9 +7,26 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const argv = process.argv.slice(2);
-const outEq = argv.find((t) => t.startsWith("--out="));
-const outIdx = argv.indexOf("--out");
-const outArg = outEq ? outEq.slice("--out=".length) : outIdx >= 0 ? argv[outIdx + 1] : null;
+let outArg = null;
+for (let i = 0; i < argv.length; i += 1) {
+  const token = argv[i];
+  if (token === "--out") {
+    const next = argv[i + 1];
+    if (next === undefined || next === "" || next.startsWith("-")) {
+      console.error("Error: --out requires a non-empty path value (got missing or invalid value).");
+      process.exit(1);
+    }
+    outArg = next;
+    i += 1;
+  } else if (token.startsWith("--out=")) {
+    const val = token.slice("--out=".length);
+    if (!val || val.startsWith("-")) {
+      console.error("Error: --out= requires a non-empty path value (got empty or invalid value).");
+      process.exit(1);
+    }
+    outArg = val;
+  }
+}
 const outFile = outArg
   ? path.resolve(process.cwd(), outArg)
   : path.resolve(__dirname, "..", "server", "dashboard-app.html");

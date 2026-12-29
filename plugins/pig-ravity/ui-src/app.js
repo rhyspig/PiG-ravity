@@ -248,6 +248,7 @@ async function applyUpdateNow() {
     });
     const result = data?.updateApplyResult || {};
     applyPayload(data);
+    if (state.tab === "stats" && data?.stats) renderMain();
     if (result.ok) {
       state.updateBarOpen = false;
       renderChrome();
@@ -409,9 +410,16 @@ async function preloadCatalog() {
   }
 }
 
-async function refreshStats(range, { silent = false } = {}) {
+function statsSignature(st) {
+  const s = st || EMPTY_STATS;
+  const sum = s.summary || {};
+  return `${num(sum.runs)}|${num(sum.totalTokens)}|${(s.series || []).length}`;
+}
+
+async function refreshStats(range, { silent = false, runsOnly = false } = {}) {
   const seq = ++statsSeq;
   statsLoading = true;
+  const prevSig = runsOnly ? statsSignature(state.stats) : "";
   try {
     const data = await callTool("pig_ui_get_state", {
       range,
@@ -420,7 +428,14 @@ async function refreshStats(range, { silent = false } = {}) {
     });
     if (seq !== statsSeq) return;
     applyPayload(data);
-    if (state.tab === "stats") renderMain();
+    if (runsOnly) {
+      const nextSig = statsSignature(state.stats);
+      if (state.tab === "stats" && nextSig !== prevSig && state.chartHover == null) {
+        renderMain();
+      }
+    } else if (state.tab === "stats") {
+      renderMain();
+    }
     renderChrome();
   } catch {
     if (!silent) setToast("失败", "err");
@@ -460,6 +475,7 @@ async function checkUpdateManual() {
       forceUpdateCheck: true,
     });
     applyPayload(data);
+    if (state.tab === "stats" && data?.stats) renderMain();
     if (state.updateStatus?.hasUpdate) {
       state.updateBarOpen = true;
       renderChrome();
@@ -634,26 +650,37 @@ async function saveCustomProvider() {
     api: CUSTOM_APIS.includes(f.api) ? f.api : CUSTOM_APIS[0],
     models,
   };
+  let configSaved = false;
   try {
     const data = await callTool("pig_ui_save_config", {
       customProviders: { [id]: entry },
     });
     applyPayload(data);
-    const key = String(f.apiKey || "").trim();
-    if (key) {
-      const credData = await callTool("pig_ui_set_credential", { provider: id, apiKey: key });
-      applyPayload(credData);
-      delete state.testStates[id];
-    }
+    configSaved = true;
     state.customForm = null;
     state.selectedProviderId = id;
     state.providerSearch = "";
     state.providerFilter = "all";
     state.modelSearch = "";
     renderAll();
-    setToast("已保存", "ok");
   } catch {
     setToast("失败", "err");
+    return;
+  }
+  const key = String(f.apiKey || "").trim();
+  if (!key) {
+    setToast("已保存", "ok");
+    return;
+  }
+  try {
+    const credData = await callTool("pig_ui_set_credential", { provider: id, apiKey: key });
+    applyPayload(credData);
+    delete state.testStates[id];
+    renderAll();
+    setToast("已保存", "ok");
+  } catch {
+    renderAll();
+    setToast(configSaved ? "配置已保存，但密钥保存失败" : "失败", "warn");
   }
 }
 
@@ -756,7 +783,7 @@ function tickRuns() {
     Date.now() - runsPollAt >= 2500
   ) {
     runsPollAt = Date.now();
-    refreshStats(state.range, { silent: true });
+    refreshStats(state.range, { silent: true, runsOnly: true });
   }
 }
 
@@ -1545,7 +1572,11 @@ function setChartHover(index, clientX, clientY) {
   }
   const bucket = (state.stats?.series || [])[index];
   const geomBucket = chartGeom?.buckets?.[index];
-  if (!bucket || !geomBucket) return;
+  if (!bucket || !geomBucket) {
+    state.chartHover = null;
+    if (tip) tip.style.display = "none";
+    return;
+  }
   state.chartHover = { idx: index, clientX: num(clientX), clientY: num(clientY) };
   document.querySelector(`.bar-g[data-bucket="${index}"]`)?.classList.add("hot");
   guide?.setAttribute("x1", String(geomBucket.cx));
@@ -1591,6 +1622,7 @@ const ACTIONS = {
     const tab = el.dataset.tab === "config" ? "config" : "stats";
     if (tab === state.tab) return;
     state.tab = tab;
+    if (tab === "config" && !Array.isArray(state.providers)) preloadCatalog();
     renderAll();
   },
   "open-active": () => {
@@ -1799,9 +1831,21 @@ function startAutoRefresh() {
 
 app.ontoolinput = (input) => {
   const args = input?.arguments || {};
-  if (args.range && RANGES.some((r) => r.id === args.range)) state.range = args.range;
-  if (args.tab === "config" || args.tab === "stats") state.tab = args.tab;
-  renderChrome();
+  let changed = false;
+  if (args.range && RANGES.some((r) => r.id === args.range) && args.range !== state.range) {
+    state.range = args.range;
+    changed = true;
+  }
+  if ((args.tab === "config" || args.tab === "stats") && args.tab !== state.tab) {
+    state.tab = args.tab;
+    changed = true;
+  }
+  if (changed) {
+    if (state.tab === "config" && !Array.isArray(state.providers)) preloadCatalog();
+    renderAll();
+  } else {
+    renderChrome();
+  }
 };
 
 app.ontoolresult = (result) => {

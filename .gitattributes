@@ -6,5 +6,6 @@
 *.md text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+*.html text eol=lf
 *.ps1 text eol=crlf
 *.png binary
