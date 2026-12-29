@@ -168,12 +168,27 @@ function rotateLedgerFileIfNeeded(
   }
 
   const cutoff = nowMs - MAX_RETENTION_DAYS * MS_DAY;
-  const kept = parseJsonl(rawText)
-    .items.filter((rec) => {
+  // Merge any previously archived records so repeated rotations never drop history.
+  let existingArchiveText = "";
+  try {
+    existingArchiveText = fs.readFileSync(archivePath, "utf8");
+  } catch {
+    existingArchiveText = "";
+  }
+  const mergedRecords = [];
+  const seenKeys = new Set();
+  for (const source of [existingArchiveText, rawText]) {
+    for (const rec of parseJsonl(source).items) {
       const ts = Number(rec.ts);
-      return Number.isFinite(ts) && ts >= cutoff;
-    })
-    .map((rec) => JSON.stringify(rec));
+      if (!Number.isFinite(ts) || ts < cutoff) continue;
+      const key = recordDedupKey(rec);
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      mergedRecords.push(rec);
+    }
+  }
+  mergedRecords.sort((a, b) => Number(a.ts) - Number(b.ts));
+  const kept = mergedRecords.map((rec) => JSON.stringify(rec));
 
   try {
     writeFileAtomicSync(archivePath, kept.length ? kept.join("\n") + "\n" : "", {
@@ -241,6 +256,28 @@ export function appendInvocationLedger(
   // Keep the emitted record compact: empty project identity fields are omitted.
   if (!projectId) delete record.projectId;
   if (!projectRootValue) delete record.projectRoot;
+
+  // Non-Antigravity mode always records to the global ledger that
+  // aggregatePluginStats reads from, regardless of any projectRoot hint.
+  const globalLedgerPath = getLedgerPath(stateRoot);
+  if (projectsInfo.active !== true && targetLedgerPath !== globalLedgerPath) {
+    try {
+      fs.mkdirSync(stateRoot, { recursive: true });
+      rotateLedgerFileIfNeeded(
+        globalLedgerPath,
+        getArchivePath(stateRoot),
+        now,
+        MAX_LEDGER_BYTES
+      );
+      fs.appendFileSync(globalLedgerPath, JSON.stringify(record) + "\n", "utf8");
+    } catch (err) {
+      // best-effort: never break the caller's invocation on ledger IO failure
+      console.error(
+        "[pig-ravity] failed to append global invocation ledger:",
+        err?.message || String(err)
+      );
+    }
+  }
 
   try {
     if (targetProjectRoot) {
@@ -368,6 +405,7 @@ export function migrateLegacyGlobalLedgerToProjects(stateRoot, projectsInfo) {
   }
   if (readableLegacyCount === 0) return result;
 
+  let failedBuckets = 0;
   for (const bucket of perProjectLines.values()) {
     if (bucket.lines.length === 0) continue;
     try {
@@ -377,9 +415,11 @@ export function migrateLegacyGlobalLedgerToProjects(stateRoot, projectsInfo) {
       fs.appendFileSync(ledgerPath, bucket.lines.join("\n") + "\n", "utf8");
       clearStatsCache();
     } catch {
-      // best-effort migration
+      // best-effort migration: keep legacy file for a later retry
+      failedBuckets += 1;
     }
   }
+  if (failedBuckets > 0) return result;
 
   for (const legacyPath of legacyPaths) {
     try {

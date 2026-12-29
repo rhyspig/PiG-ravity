@@ -37,6 +37,26 @@ const SERVER_COPY_EXTS = new Set([".mjs", ".json", ".html"]);
 
 const inProcessUpdates = new Set();
 
+/** Short per-cache failure backoff so non-forced checks do not hammer a dead remote. */
+const UPDATE_FAILURE_BACKOFF_MS = 5 * 60 * 1000;
+const updateFailureBackoff = new Map();
+
+function markCheckFailure(cachePath, nowMs) {
+  if (!cachePath) return;
+  updateFailureBackoff.set(cachePath, nowMs);
+}
+
+function clearCheckFailure(cachePath) {
+  if (!cachePath) return;
+  updateFailureBackoff.delete(cachePath);
+}
+
+function isBackingOff(cachePath, nowMs) {
+  if (!cachePath) return false;
+  const failedAt = updateFailureBackoff.get(cachePath);
+  return Number.isFinite(failedAt) && nowMs - failedAt < UPDATE_FAILURE_BACKOFF_MS;
+}
+
 function sanitizeTimeout(timeoutMs, fallback) {
   const n = Number(timeoutMs);
   return Number.isFinite(n) && n > 0 ? n : fallback;
@@ -467,8 +487,22 @@ function readUserConfig(destConfig) {
 function mergeConfigInto({ srcConfig, destConfig, mergeFn }) {
   const defaults = JSON.parse(fs.readFileSync(srcConfig, "utf8"));
   const merged = mergeFn(defaults, readUserConfig(destConfig));
-  fs.mkdirSync(path.dirname(destConfig), { recursive: true });
-  fs.writeFileSync(destConfig, `${JSON.stringify(merged, null, 2)}\n`, "utf8");
+  writeJsonAtomicSync(destConfig, merged);
+}
+
+/**
+ * Commit SHA recorded for an applied update: explicit argument first, then the
+ * cached latest commit for the same source. Never falls back to the previous
+ * local commit (which would re-trigger updates forever).
+ */
+function resolveUpdateCommit({ latestCommit = "", stateRoot = "", sourceId = "github" } = {}) {
+  const explicit = typeof latestCommit === "string" ? latestCommit.trim().slice(0, 7) : "";
+  if (explicit) return explicit;
+  const cached = readCacheFile(getCachePath(stateRoot));
+  if (cached && cached.source === sourceId && typeof cached.latestCommit === "string") {
+    return cached.latestCommit.trim().slice(0, 7);
+  }
+  return "";
 }
 
 async function mergePluginConfig({ sourcePluginDir, archiveRoot, pluginRoot, logger }) {
@@ -696,16 +730,26 @@ export async function applyPluginUpdate({
     }
 
     const newLockHash = sha256File(path.join(destServerDir, "package-lock.json"));
+    const commit = resolveUpdateCommit({
+      latestCommit,
+      stateRoot: resolvedStateRoot,
+      sourceId,
+    });
     let depsUpdated = false;
-    let depsError = null;
     if (newLockHash && newLockHash !== oldLockHash) {
       const npmRes = runNpmCi(destServerDir);
-      if (npmRes.ok) {
-        depsUpdated = true;
-      } else {
-        depsError = npmRes.error;
+      if (!npmRes.ok) {
         logger?.warn?.("update.npm_ci_failed", { error: npmRes.error });
+        return {
+          ok: false,
+          updatedFrom,
+          updatedTo: newVersion,
+          commit,
+          depsUpdated: false,
+          error: npmRes.error || "npm ci failed",
+        };
       }
+      depsUpdated = true;
     }
 
     const archiveRoot = path.resolve(sourcePluginDir, "..", "..");
@@ -716,12 +760,13 @@ export async function applyPluginUpdate({
       logger,
     });
 
-    const commit =
-      (typeof latestCommit === "string" ? latestCommit.trim().slice(0, 7) : "") ||
-      local.currentCommit ||
-      "";
     const installedAt = new Date().toISOString();
-    writeJsonAtomic(path.join(resolvedPluginRoot, "install-meta.json"), {
+    const metaPath = path.join(resolvedPluginRoot, "install-meta.json");
+    const prevMeta = readJsonSafeSync(metaPath);
+    const metaBase =
+      prevMeta && typeof prevMeta === "object" && !Array.isArray(prevMeta) ? prevMeta : {};
+    writeJsonAtomic(metaPath, {
+      ...metaBase,
       version: newVersion,
       commit,
       source: sourceId,
@@ -757,7 +802,6 @@ export async function applyPluginUpdate({
       depsUpdated,
       hotReloaded,
     };
-    if (depsError) result.depsError = depsError;
     if (cfgMerge?.merged) result.configMerged = true;
   } catch (err) {
     result = { ok: false, error: err?.message || String(err) };
@@ -779,6 +823,46 @@ export async function applyPluginUpdate({
     inProcessUpdates.delete(lockKey);
   }
 
+  return result;
+}
+
+async function runAutoUpdate({
+  result,
+  pluginRoot,
+  stateRoot,
+  source,
+  latestVersion,
+  latestCommit,
+  fetchImpl,
+  logger,
+  allowInRepo,
+  timeoutMs,
+}) {
+  try {
+    const applied = await applyPluginUpdate({
+      pluginRoot,
+      stateRoot,
+      source,
+      latestVersion,
+      latestCommit: latestCommit || "",
+      fetchImpl,
+      logger,
+      allowInRepo,
+      timeoutMs: Math.max(sanitizeTimeout(timeoutMs, 6000), 30000),
+    });
+    if (applied?.ok) {
+      result.autoUpdated = true;
+      result.updatedTo = applied.updatedTo || latestVersion;
+      result.restartRequired = true;
+      result.hasUpdate = false;
+    } else if (applied?.skipped) {
+      result.autoUpdateSkipped = applied.skipped;
+    } else if (applied && applied.ok === false) {
+      result.autoUpdateError = applied.error || "auto update failed";
+    }
+  } catch (err) {
+    result.autoUpdateError = err?.message || String(err);
+  }
   return result;
 }
 
@@ -818,9 +902,50 @@ export async function checkForPluginUpdate({
 
   if (!force) {
     const cached = readCacheFile(cachePath);
+    const backingOff = isBackingOff(cachePath, nowMs);
     if (isCacheFresh(cached, local, sourceId, nowMs)) {
+      if (autoUpdate === true && cached.hasUpdate === true && !backingOff) {
+        const cachedResult = {
+          ...baseResult,
+          latestVersion: cached.latestVersion ?? null,
+          latestCommit: cached.latestCommit || "",
+          hasUpdate: true,
+          source: sourceId,
+          checkedAt: new Date(nowMs).toISOString(),
+          releaseUrl:
+            typeof cached.releaseUrl === "string" ? cached.releaseUrl : baseResult.releaseUrl,
+          updateCommand: getUpdateCommand(),
+          error: null,
+        };
+        await runAutoUpdate({
+          result: cachedResult,
+          pluginRoot,
+          stateRoot,
+          source,
+          latestVersion: cachedResult.latestVersion || "",
+          latestCommit: cachedResult.latestCommit || "",
+          fetchImpl: customFetch,
+          logger,
+          allowInRepo,
+          timeoutMs,
+        });
+        if (cachedResult.autoUpdated) clearCheckFailure(cachePath);
+        else markCheckFailure(cachePath, nowMs);
+        return { ...cachedResult, cached: true };
+      }
       const { checkedAtMs: _checkedAtMs, ...rest } = cached;
       return { ...baseResult, ...rest, cached: true };
+    }
+    if (backingOff) {
+      const cachedView = cached && typeof cached === "object" ? cached : null;
+      return {
+        ...baseResult,
+        latestVersion: cachedView?.latestVersion ?? null,
+        latestCommit: cachedView?.latestCommit ?? null,
+        hasUpdate: Boolean(cachedView?.hasUpdate),
+        error: "update check failed recently; retry later",
+        cached: Boolean(cachedView),
+      };
     }
   }
 
@@ -846,6 +971,7 @@ export async function checkForPluginUpdate({
     if (!remoteVersion) throw new Error("remote plugin.json missing version");
     latestVersion = remoteVersion;
   } catch (err) {
+    markCheckFailure(cachePath, nowMs);
     return {
       ...baseResult,
       error: err?.message || String(err),
@@ -893,32 +1019,21 @@ export async function checkForPluginUpdate({
     error: null,
   };
 
+  clearCheckFailure(cachePath);
+
   if (hasUpdate && autoUpdate === true) {
-    try {
-      const applied = await applyPluginUpdate({
-        pluginRoot,
-        stateRoot,
-        source,
-        latestVersion,
-        latestCommit: latestCommit || "",
-        fetchImpl: customFetch,
-        logger,
-        allowInRepo,
-        timeoutMs: Math.max(sanitizeTimeout(timeoutMs, 6000), 30000),
-      });
-      if (applied?.ok) {
-        result.autoUpdated = true;
-        result.updatedTo = applied.updatedTo || latestVersion;
-        result.restartRequired = true;
-        result.hasUpdate = false;
-      } else if (applied?.skipped) {
-        result.autoUpdateSkipped = applied.skipped;
-      } else if (applied && applied.ok === false) {
-        result.autoUpdateError = applied.error || "auto update failed";
-      }
-    } catch (err) {
-      result.autoUpdateError = err?.message || String(err);
-    }
+    await runAutoUpdate({
+      result,
+      pluginRoot,
+      stateRoot,
+      source,
+      latestVersion,
+      latestCommit: latestCommit || "",
+      fetchImpl: customFetch,
+      logger,
+      allowInRepo,
+      timeoutMs,
+    });
   }
 
   if (!result.autoUpdated) {

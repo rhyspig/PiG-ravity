@@ -116,9 +116,13 @@ export function extractSymbolsFromSource(relPath, content) {
 
   let text = content;
   if (ext === ".vue" || ext === ".svelte") {
-    const m = content.match(/<script[^>]*>([\s\S]*?)<\/script>/i);
-    if (!m) return [];
-    text = m[1];
+    // Merge every <script> block (SFCs may carry both <script> and <script setup>).
+    const blocks = [];
+    for (const m of content.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)) {
+      blocks.push(m[1]);
+    }
+    if (blocks.length === 0) return [];
+    text = blocks.join("\n");
   }
 
   const symbols = [];
@@ -171,8 +175,9 @@ export function extractSymbolsFromSource(relPath, content) {
 }
 
 function isFilteredOut(rel, basename) {
-  const parts = rel.split("/");
-  for (const seg of parts) {
+  // Only directory segments are checked so plain files named e.g. "build" survive.
+  const dirParts = rel.split("/").slice(0, -1);
+  for (const seg of dirParts) {
     if (DEFAULT_IGNORED_DIRS.has(seg)) return true;
   }
   const ext = path.extname(basename).toLowerCase();
@@ -252,11 +257,23 @@ async function writeFileAtomic(filePath, content) {
 
 function normalizeSubdirPrefix(subdir) {
   if (typeof subdir !== "string") return "";
-  return subdir
+  const cleaned = subdir
     .trim()
     .replaceAll("\\", "/")
     .replace(/^\.?\/+/, "")
     .replace(/\/+$/, "");
+  // "." resolves to the scan root itself, not a real sub-path.
+  return cleaned === "." ? "" : cleaned;
+}
+
+function isInsideBaseDir(baseDir, targetDir) {
+  const rel = path.relative(baseDir, targetDir);
+  return (
+    Boolean(rel) &&
+    rel !== ".." &&
+    !rel.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(rel)
+  );
 }
 
 function loadRepoMapCacheState(cwd, { subdir = "", antigravityProjectsDir } = {}) {
@@ -265,7 +282,16 @@ function loadRepoMapCacheState(cwd, { subdir = "", antigravityProjectsDir } = {}
   const cacheDir = getProjectDataDir(projectRoot);
   const cacheJsonPath = path.join(cacheDir, "repo-map.json");
   const cacheTxtPath = path.join(cacheDir, "repo-map.txt");
-  const prefix = normalizeSubdirPrefix(subdir);
+  // Shared .pig-ravity cache is keyed relative to projectRoot so scans from
+  // nested cwds never collide with (or prune) the main project's keys.
+  const relFromProjectPrefix = isInsideBaseDir(projectRoot, rootDir)
+    ? normalizeSubdirPrefix(path.relative(projectRoot, rootDir))
+    : "";
+  const keyPrefix = relFromProjectPrefix ? `${relFromProjectPrefix}/` : "";
+  const normalizedSubdir = normalizeSubdirPrefix(subdir);
+  const prefix = normalizedSubdir
+    ? `${keyPrefix}${normalizedSubdir}`
+    : relFromProjectPrefix;
 
   const parsed = readJsonSafeSync(cacheJsonPath);
   const cache =
@@ -275,7 +301,16 @@ function loadRepoMapCacheState(cwd, { subdir = "", antigravityProjectsDir } = {}
       ? parsed
       : null;
 
-  return { rootDir, projectRoot, cacheDir, cacheJsonPath, cacheTxtPath, prefix, cache };
+  return {
+    rootDir,
+    projectRoot,
+    cacheDir,
+    cacheJsonPath,
+    cacheTxtPath,
+    prefix,
+    keyPrefix,
+    cache,
+  };
 }
 
 function buildRepoMapCacheInfo({ cacheDir, cacheJsonPath, cacheTxtPath, prefix, cache }) {
@@ -342,7 +377,11 @@ export async function generateRepoMap({
   const hasSubdir = Boolean(subdir && subdir.trim());
   const scanRoot = hasSubdir ? path.resolve(rootDir, subdir.trim()) : rootDir;
   const relScan = path.relative(rootDir, scanRoot);
-  if (relScan.startsWith("..") || path.isAbsolute(relScan)) {
+  if (
+    relScan === ".." ||
+    relScan.startsWith(`..${path.sep}`) ||
+    path.isAbsolute(relScan)
+  ) {
     throw new Error(`subdir resolves outside cwd: ${subdir}`);
   }
   try {
@@ -352,8 +391,11 @@ export async function generateRepoMap({
   }
 
   const normalizedRelScan = normalizeSubdirPrefix(relScan);
-  const subdirPrefix = hasSubdir && normalizedRelScan ? `${normalizedRelScan}/` : "";
-  const cacheState = loadRepoMapCacheState(rootDir, { subdir, antigravityProjectsDir });
+  const subdirPrefix = normalizedRelScan ? `${normalizedRelScan}/` : "";
+  const cacheState = loadRepoMapCacheState(rootDir, {
+    subdir: normalizedRelScan,
+    antigravityProjectsDir,
+  });
   const cacheInfo = buildRepoMapCacheInfo(cacheState);
   if (!generate && !refresh && cacheInfo.empty) {
     const elapsedMs = Date.now() - startedAt;
@@ -381,7 +423,9 @@ export async function generateRepoMap({
     };
   }
 
-  const { cacheDir, cacheJsonPath, cacheTxtPath } = cacheState;
+  const { cacheDir, cacheJsonPath, cacheTxtPath, keyPrefix } = cacheState;
+  // Cache-key namespace owned by this scan (empty means the whole cache).
+  const scanPrefix = `${keyPrefix}${subdirPrefix}`;
   ensureProjectDataDir(cacheState.projectRoot);
 
   let prevCache = {};
@@ -392,7 +436,7 @@ export async function generateRepoMap({
   let files = [];
   let truncatedWalk = false;
   try {
-    files = await listFilesWithGit(rootDir, hasSubdir ? subdirPrefix.replace(/\/$/, "") : "");
+    files = await listFilesWithGit(rootDir, normalizedRelScan);
     if (files.length > MAX_FILES_WALK) {
       files = files.slice(0, MAX_FILES_WALK);
       truncatedWalk = true;
@@ -408,6 +452,8 @@ export async function generateRepoMap({
   let cacheHits = 0;
   let parsedCount = 0;
   const outputLines = [];
+  // Only files that still exist on disk are considered live for pruning.
+  const liveSet = new Set();
 
   for (const { full, rel } of files) {
     let st;
@@ -417,7 +463,9 @@ export async function generateRepoMap({
       continue;
     }
 
-    const prev = prevCache[rel];
+    const cacheKey = `${keyPrefix}${rel}`;
+    liveSet.add(cacheKey);
+    const prev = prevCache[cacheKey];
     let symbols = [];
     if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size && Array.isArray(prev.symbols)) {
       symbols = prev.symbols;
@@ -431,22 +479,21 @@ export async function generateRepoMap({
           symbols = [];
         }
       }
-      nextCache[rel] = { mtimeMs: st.mtimeMs, size: st.size, symbols };
+      nextCache[cacheKey] = { mtimeMs: st.mtimeMs, size: st.size, symbols };
       parsedCount += 1;
     }
 
     outputLines.push(symbols.length > 0 ? `${rel} | ${symbols.join(", ")}` : rel);
   }
 
-  // Prune deleted keys: full scan prunes all; subdir scan prunes only its own prefix
-  const liveSet = new Set(files.map((f) => f.rel));
-  if (!hasSubdir) {
+  // Prune deleted keys: a scan scoped to a subdir/subproject prunes only its own prefix.
+  if (scanPrefix) {
     for (const key of Object.keys(nextCache)) {
-      if (!liveSet.has(key)) delete nextCache[key];
+      if (key.startsWith(scanPrefix) && !liveSet.has(key)) delete nextCache[key];
     }
   } else {
     for (const key of Object.keys(nextCache)) {
-      if (key.startsWith(subdirPrefix) && !liveSet.has(key)) delete nextCache[key];
+      if (!liveSet.has(key)) delete nextCache[key];
     }
   }
 

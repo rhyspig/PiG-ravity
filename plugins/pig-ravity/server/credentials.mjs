@@ -9,6 +9,7 @@ export function maskSecret(secret) {
   if (typeof secret !== "string") return "";
   const value = secret.trim();
   if (!value) return "";
+  if (value.length <= 4) return "****";
   if (value.length <= 8) {
     return `${value.slice(0, 2)}****`;
   }
