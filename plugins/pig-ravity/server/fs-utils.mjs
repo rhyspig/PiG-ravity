@@ -14,27 +14,77 @@ export function isPlainObject(v) {
  */
 export function canonicalRealpath(targetPath) {
   if (typeof targetPath !== "string" || !targetPath.trim()) return "";
-  const resolved = path.resolve(targetPath);
-  try {
-    return fs.realpathSync.native(resolved);
-  } catch {
-    // fall through to ancestor walk
-  }
-  const tail = [];
-  let cur = resolved;
+  let cur = path.resolve(targetPath);
+  let tail = [];
+  let symlinkHops = 0;
   for (let i = 0; i < 512; i++) {
+    let realCur = null;
+    try {
+      realCur = fs.realpathSync.native(cur);
+    } catch {
+      realCur = null;
+    }
+    if (realCur !== null) {
+      if (tail.length === 0) return realCur;
+      const nextPath = path.join(realCur, tail[0]);
+      let nextStat = null;
+      try {
+        nextStat = fs.lstatSync(nextPath);
+      } catch {
+        nextStat = null;
+      }
+      if (!nextStat) {
+        return path.join(realCur, ...tail);
+      }
+      if (nextStat.isSymbolicLink()) {
+        if (symlinkHops >= 32) return path.join(realCur, ...tail);
+        symlinkHops += 1;
+        let linkTarget;
+        try {
+          linkTarget = fs.readlinkSync(nextPath);
+        } catch {
+          return path.join(realCur, ...tail);
+        }
+        const expanded = path.resolve(path.dirname(nextPath), linkTarget);
+        const rest = tail.slice(1);
+        cur = rest.length > 0 ? path.join(expanded, ...rest) : expanded;
+        tail = [];
+        continue;
+      }
+      cur = nextPath;
+      tail = tail.slice(1);
+      continue;
+    }
+    let curStat = null;
+    try {
+      curStat = fs.lstatSync(cur);
+    } catch {
+      curStat = null;
+    }
+    if (curStat && curStat.isSymbolicLink()) {
+      if (symlinkHops >= 32) {
+        return tail.length > 0 ? path.join(cur, ...tail) : cur;
+      }
+      symlinkHops += 1;
+      let linkTarget;
+      try {
+        linkTarget = fs.readlinkSync(cur);
+      } catch {
+        return tail.length > 0 ? path.join(cur, ...tail) : cur;
+      }
+      const expanded = path.resolve(path.dirname(cur), linkTarget);
+      cur = tail.length > 0 ? path.join(expanded, ...tail) : expanded;
+      tail = [];
+      continue;
+    }
     const parent = path.dirname(cur);
-    if (parent === cur) return resolved;
+    if (parent === cur) {
+      return tail.length > 0 ? path.join(cur, ...tail) : cur;
+    }
     tail.unshift(path.basename(cur));
     cur = parent;
-    try {
-      const realParent = fs.realpathSync.native(cur);
-      return tail.length > 0 ? path.join(realParent, ...tail) : realParent;
-    } catch {
-      // keep walking up
-    }
   }
-  return resolved;
+  return tail.length > 0 ? path.join(cur, ...tail) : cur;
 }
 
 export function makeTmpPath(filePath) {

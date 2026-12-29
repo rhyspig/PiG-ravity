@@ -159,6 +159,9 @@ if ($DryRun) {
   if ($LASTEXITCODE -ne 0) {
     Fail "Failed to merge config.json (exit $LASTEXITCODE)"
   }
+  if (-not (Test-Path $ConfigTarget)) {
+    Fail "Config merge did not produce $ConfigTarget"
+  }
   Write-Host "    Merged config.json with any new default fields (user values preserved)"
 }
 

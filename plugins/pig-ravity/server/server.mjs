@@ -147,7 +147,7 @@ const TOOL_DEFINITIONS = [
         read_only: {
           type: "boolean",
           description:
-            "Set true for code reviews or read-only audits; mounts only read + shell tools and rolls back any file modifications.",
+            "Set true for code reviews or read-only audits; mounts read/grep/find/ls only (no shell); rolls back any file modifications.",
         },
         allow_unrestricted: {
           type: "boolean",
@@ -581,15 +581,16 @@ export async function executeToolCall(
     if (name === "pig_list_providers") {
       const pluginCfg = fns.loadConfig(configPath);
       const providers = await fns.discoverProviders(pluginCfg, { stateRoot });
+      const defaults = exportShareableModelConfig(pluginCfg);
       activeLogger.info("tool.pig_list_providers", { count: providers.length });
       return {
         content: [
           {
             type: "text",
-            text: JSON.stringify({ defaults: pluginCfg, providers }, null, 2),
+            text: JSON.stringify({ defaults, providers }, null, 2),
           },
         ],
-        structuredContent: { defaults: pluginCfg, providers },
+        structuredContent: { defaults, providers },
       };
     }
 

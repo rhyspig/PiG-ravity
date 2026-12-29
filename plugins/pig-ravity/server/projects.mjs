@@ -98,7 +98,7 @@ function realKeyFor(localPath) {
 
 export function loadAntigravityProjects(projectsDir = getDefaultAntigravityProjectsDir()) {
   const dir = typeof projectsDir === "string" ? projectsDir.trim() : "";
-  const inactive = { active: false, projectsDir: dir, signature: "", projects: [] };
+  const inactive = { active: false, projectsDir: dir, signature: "", projects: [], hasParseErrors: false };
   if (!dir) return inactive;
 
   let entries;
@@ -115,12 +115,14 @@ export function loadAntigravityProjects(projectsDir = getDefaultAntigravityProje
 
   const signatureParts = [];
   const projects = [];
+  let hasParseErrors = false;
   for (const name of jsonNames) {
     const fullPath = path.join(dir, name);
     let fileStat;
     try {
       fileStat = fs.statSync(fullPath);
     } catch {
+      hasParseErrors = true;
       continue;
     }
     signatureParts.push(`${name}:${fileStat.mtimeMs}:${fileStat.size}`);
@@ -129,6 +131,7 @@ export function loadAntigravityProjects(projectsDir = getDefaultAntigravityProje
     try {
       obj = JSON.parse(fs.readFileSync(fullPath, "utf8"));
     } catch {
+      hasParseErrors = true;
       continue;
     }
     if (!isPlainObject(obj) || obj.sidecar) continue;
@@ -161,6 +164,7 @@ export function loadAntigravityProjects(projectsDir = getDefaultAntigravityProje
     projectsDir: dir,
     signature: signatureParts.join("|"),
     projects,
+    hasParseErrors,
   };
 }
 
@@ -408,36 +412,50 @@ export function syncKnownProjectsAndCleanupDeleted(stateRoot, projectsInfo) {
     const id = String(proj.id || "");
     const primaryRoot = roots[0]?.raw || "";
     if (!id || !primaryRoot) continue;
-    nextKnown[id] = { root: primaryRoot, name: proj.name || id };
+    nextKnown[id] = {
+      root: primaryRoot,
+      roots: roots.map((r) => r?.raw).filter(Boolean),
+      name: proj.name || id,
+    };
     for (const r of roots) {
       if (r?.raw) currentRootKeys.add(normalizeKey(r.raw));
     }
   }
 
-  const seenOldRootKeys = new Set();
-  for (const entry of Object.values(prevKnown)) {
-    const oldRoot = typeof entry?.root === "string" ? entry.root.trim() : "";
-    if (!oldRoot) continue;
-    const rootKey = normalizeKey(oldRoot);
-    if (seenOldRootKeys.has(rootKey)) continue;
-    seenOldRootKeys.add(rootKey);
-    if (currentRootKeys.has(rootKey)) continue;
-    const target = path.join(oldRoot, PROJECT_DATA_DIRNAME);
-    const resolvedTarget = path.resolve(target);
-    const resolvedRoot = path.resolve(oldRoot);
-    if (!resolvedTarget.startsWith(resolvedRoot + path.sep)) continue;
-    if (!fs.existsSync(resolvedTarget)) continue;
-    if (hasLiveLock(resolvedTarget)) continue;
-    try {
-      fs.rmSync(resolvedTarget, { recursive: true, force: true });
-      result.removedProjectDataDirs.push(resolvedTarget);
-    } catch {
-      // best-effort removal
+  if (projectsInfo.hasParseErrors !== true) {
+    const seenOldRootKeys = new Set();
+    for (const entry of Object.values(prevKnown)) {
+      const entryRoots = Array.isArray(entry?.roots)
+        ? entry.roots.filter((r) => typeof r === "string" && r.trim())
+        : [];
+      if (entryRoots.length === 0 && typeof entry?.root === "string" && entry.root.trim()) {
+        entryRoots.push(entry.root);
+      }
+      for (const rawOldRoot of entryRoots) {
+        const oldRoot = rawOldRoot.trim();
+        if (!oldRoot) continue;
+        const rootKey = normalizeKey(oldRoot);
+        if (seenOldRootKeys.has(rootKey)) continue;
+        seenOldRootKeys.add(rootKey);
+        if (currentRootKeys.has(rootKey)) continue;
+        const target = path.join(oldRoot, PROJECT_DATA_DIRNAME);
+        const resolvedTarget = path.resolve(target);
+        const resolvedRoot = path.resolve(oldRoot);
+        if (!resolvedTarget.startsWith(resolvedRoot + path.sep)) continue;
+        if (!fs.existsSync(resolvedTarget)) continue;
+        if (hasLiveLock(resolvedTarget)) continue;
+        try {
+          fs.rmSync(resolvedTarget, { recursive: true, force: true });
+          result.removedProjectDataDirs.push(resolvedTarget);
+        } catch {
+          // best-effort removal
+        }
+      }
     }
-  }
 
-  if (JSON.stringify(prevKnown) !== JSON.stringify(nextKnown)) {
-    writeJsonAtomicSync(knownPath, nextKnown);
+    if (JSON.stringify(prevKnown) !== JSON.stringify(nextKnown)) {
+      writeJsonAtomicSync(knownPath, nextKnown);
+    }
   }
 
   const cleanupLegacyDir = (dirPath, bucket) => {

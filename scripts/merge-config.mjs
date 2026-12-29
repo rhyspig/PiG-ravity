@@ -3,6 +3,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const isPlainObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 /**
  * Deep-merge user config over defaults: keep every existing user value while
@@ -13,6 +14,7 @@ export function deepMergeDefaults(defaults, user) {
   if (!isPlainObj(user)) return user;
   const out = { ...defaults };
   for (const [key, value] of Object.entries(user)) {
+    if (DANGEROUS_KEYS.has(key)) continue;
     const base = isPlainObj(defaults) ? defaults[key] : undefined;
     if (isPlainObj(value) && isPlainObj(base)) {
       out[key] = deepMergeDefaults(base, value);
@@ -71,9 +73,25 @@ export function mergeConfigFiles(srcDefaultPath, dstUserPath) {
   return merged;
 }
 
+function resolveRealPath(p) {
+  try {
+    return fs.realpathSync(path.resolve(p));
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+function pathsEqual(a, b) {
+  if (process.platform === "win32") return a.toLowerCase() === b.toLowerCase();
+  return a === b;
+}
+
 const isDirectRun =
   Boolean(process.argv[1]) &&
-  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  pathsEqual(
+    resolveRealPath(process.argv[1]),
+    resolveRealPath(fileURLToPath(import.meta.url))
+  );
 
 if (isDirectRun) {
   const [srcArg, dstArg] = process.argv.slice(2);

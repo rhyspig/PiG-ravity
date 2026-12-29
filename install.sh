@@ -192,6 +192,10 @@ if [[ "${DRY_RUN}" == "1" ]]; then
   fi
 else
   node "${MERGE_SCRIPT}" "${CONFIG_SRC}" "${CONFIG_DST}"
+  if [[ ! -f "${CONFIG_DST}" ]]; then
+    echo "Error: config merge did not produce ${CONFIG_DST}" >&2
+    exit 1
+  fi
   echo "    Merged config.json with any new default fields (user values preserved)"
 fi
 

@@ -247,11 +247,61 @@ const FORBIDDEN_GIT_CLEAN_FORCE_RE = new RegExp(
 );
 
 function normalizeCommandForGuard(command) {
-  return command
-    .replace(/\\\r?\n/g, " ")
-    .replace(/["'`]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  const joined = command.replace(/\\\r?\n/g, " ");
+  const tokens = [];
+  let token = "";
+  let hasToken = false;
+  let quote = "";
+  const pushToken = () => {
+    if (!hasToken) return;
+    const cleaned = token.replace(/\s+/g, "_").trim();
+    if (cleaned) tokens.push(cleaned);
+    token = "";
+    hasToken = false;
+  };
+  for (let i = 0; i < joined.length; i++) {
+    const ch = joined[i];
+    if (quote) {
+      if (ch === quote) {
+        quote = "";
+        continue;
+      }
+      if (quote === '"' && ch === "\\" && i + 1 < joined.length) {
+        const next = joined[i + 1];
+        if (next === '"' || next === "\\" || next === "`") {
+          token += next;
+          hasToken = true;
+          i += 1;
+          continue;
+        }
+      }
+      token += ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      continue;
+    }
+    if (ch === "`") {
+      // PowerShell escape / concatenation character: drop it so `comm`it` -> commit.
+      if (i + 1 < joined.length && !/\s/.test(joined[i + 1])) {
+        hasToken = true;
+        continue;
+      }
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      pushToken();
+      continue;
+    }
+    token += ch;
+    hasToken = true;
+  }
+  pushToken();
+  return tokens.join(" ");
 }
 
 export function isForbiddenBashCommand(command) {
