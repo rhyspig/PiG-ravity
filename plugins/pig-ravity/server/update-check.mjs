@@ -729,7 +729,9 @@ export async function applyPluginUpdate({
       }
     }
     for (const obsolete of ["usage.mjs", "usage-app.html", "repo-map.mjs"]) {
-      fs.rmSync(path.join(destServerDir, obsolete), { force: true });
+      if (!fs.existsSync(path.join(srcServerDir, obsolete))) {
+        fs.rmSync(path.join(destServerDir, obsolete), { force: true });
+      }
     }
 
     const newLockHash = sha256File(path.join(destServerDir, "package-lock.json"));
@@ -869,6 +871,17 @@ async function runAutoUpdate({
   return result;
 }
 
+function isRemoteCommitAncestorOfLocal(sourceRepoDir, remoteCommit, localCommit) {
+  if (!sourceRepoDir || !remoteCommit || !localCommit) return false;
+  if (!fs.existsSync(sourceRepoDir)) return false;
+  const res = spawnSync(
+    "git",
+    ["-C", sourceRepoDir, "merge-base", "--is-ancestor", remoteCommit, localCommit],
+    { encoding: "utf8", timeout: 3000, windowsHide: true }
+  );
+  return !res.error && res.status === 0;
+}
+
 export async function checkForPluginUpdate({
   pluginRoot,
   stateRoot,
@@ -1003,11 +1016,25 @@ export async function checkForPluginUpdate({
     } else if (cmp === 0) {
       const localCommit7 = localCommit.slice(0, 7);
       const remoteCommit7 = (latestCommit || "").slice(0, 7);
-      if (localCommit7 && remoteCommit7 && localCommit7 !== remoteCommit7) {
+      if (
+        localCommit7 &&
+        remoteCommit7 &&
+        localCommit7 !== remoteCommit7 &&
+        !isRemoteCommitAncestorOfLocal(local.sourceRepoDir, remoteCommit7, localCommit7)
+      ) {
         hasUpdate = true;
       }
     }
-  } else if (localCommit && latestCommit && localCommit.slice(0, 7) !== latestCommit.slice(0, 7)) {
+  } else if (
+    localCommit &&
+    latestCommit &&
+    localCommit.slice(0, 7) !== latestCommit.slice(0, 7) &&
+    !isRemoteCommitAncestorOfLocal(
+      local.sourceRepoDir,
+      latestCommit.slice(0, 7),
+      localCommit.slice(0, 7)
+    )
+  ) {
     hasUpdate = true;
   }
 

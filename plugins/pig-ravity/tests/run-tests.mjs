@@ -4258,4 +4258,108 @@ await test("Batch 5: project cleanup, ledger rotation & update regressions", asy
   });
 });
 
+await test("update-check skips downgrade when local commit is ahead of remote and preserves files present in archive", async () => {
+  await withTmp("pig-upd-ahead-", async (tmp) => {
+    const repo = path.join(tmp, "repo");
+    fs.mkdirSync(repo, { recursive: true });
+    initGitRepo(repo);
+    fs.writeFileSync(path.join(repo, "a.txt"), "v1\n", "utf8");
+    git(repo, ["add", "a.txt"]);
+    git(repo, ["commit", "-m", "v1"]);
+    const oldCommit = git(repo, ["rev-parse", "--short", "HEAD"]);
+    fs.writeFileSync(path.join(repo, "a.txt"), "v2\n", "utf8");
+    git(repo, ["add", "a.txt"]);
+    git(repo, ["commit", "-m", "v2"]);
+    const newCommit = git(repo, ["rev-parse", "--short", "HEAD"]);
+
+    const pluginRoot = path.join(tmp, "installed");
+    const stateRoot = path.join(tmp, "state");
+    fs.mkdirSync(path.join(pluginRoot, "server"), { recursive: true });
+    fs.writeFileSync(
+      path.join(pluginRoot, "plugin.json"),
+      JSON.stringify({ name: "pig-ravity", version: "2.0.0" }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(pluginRoot, "install-meta.json"),
+      JSON.stringify({
+        version: "2.0.0",
+        commit: newCommit,
+        sourceRepoDir: repo,
+      }),
+      "utf8"
+    );
+
+    const status = await checkForPluginUpdate({
+      pluginRoot,
+      stateRoot,
+      force: true,
+      autoUpdate: true,
+      allowInRepo: true,
+      fetchImpl: async (url) => {
+        if (url.includes("plugin.json")) {
+          return { ok: true, status: 200, text: async () => JSON.stringify({ version: "2.0.0" }) };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ sha: oldCommit }) };
+      },
+    });
+    assert.equal(status.hasUpdate, false, "must not treat ancestor remote commit as an update");
+    assert.equal(status.autoUpdated, false);
+
+    // Obsolete cleanup must NOT delete a file that the extracted archive still ships.
+    const kept = await applyPluginUpdate({
+      pluginRoot,
+      stateRoot,
+      source: GITHUB_UPDATE_SOURCE,
+      latestVersion: "2.0.0",
+      latestCommit: oldCommit,
+      allowInRepo: true,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => Buffer.from("tar", "utf8"),
+      }),
+      extractTarImpl: async ({ extractDir }) => {
+        const root = path.join(extractDir, "PiG-ravity-main", "plugins", "pig-ravity");
+        fs.mkdirSync(path.join(root, "server"), { recursive: true });
+        fs.writeFileSync(
+          path.join(root, "plugin.json"),
+          JSON.stringify({ name: "pig-ravity", version: "2.0.0" }),
+          "utf8"
+        );
+        fs.writeFileSync(path.join(root, "server", "repo-map.mjs"), "export const kept = 1;\n", "utf8");
+      },
+    });
+    assert.equal(kept.ok, true, kept.error);
+    assert.equal(fs.existsSync(path.join(pluginRoot, "server", "repo-map.mjs")), true);
+
+    // Once the extracted archive omits repo-map.mjs, obsolete cleanup removes it.
+    const cleaned = await applyPluginUpdate({
+      pluginRoot,
+      stateRoot,
+      source: GITHUB_UPDATE_SOURCE,
+      latestVersion: "2.0.1",
+      latestCommit: newCommit,
+      allowInRepo: true,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        arrayBuffer: async () => Buffer.from("tar", "utf8"),
+      }),
+      extractTarImpl: async ({ extractDir }) => {
+        const root = path.join(extractDir, "PiG-ravity-main", "plugins", "pig-ravity");
+        fs.mkdirSync(path.join(root, "server"), { recursive: true });
+        fs.writeFileSync(
+          path.join(root, "plugin.json"),
+          JSON.stringify({ name: "pig-ravity", version: "2.0.1" }),
+          "utf8"
+        );
+      },
+    });
+    assert.equal(cleaned.ok, true, cleaned.error);
+    assert.equal(fs.existsSync(path.join(pluginRoot, "server", "repo-map.mjs")), false);
+  });
+});
+
+
 console.log(`\nAll ${passed} PiG-ravity test suites finished (exitCode=${process.exitCode ?? 0}).`);
